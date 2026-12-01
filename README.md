@@ -150,6 +150,10 @@ sec scan --staged
   Install: `brew install --cask kaidstor/tap/sec-app` (the CLI comes along
   as a dependency). There is also a Raycast extension —
   [`raycast/`](raycast/).
+- **Quick capture** — bind `sec capture` to a global shortcut to save the
+  clipboard to `tmp/val`, or set a destination with `--path`. On macOS,
+  `sec://add` opens the new-secret form with an optional prefilled path.
+  See the [shortcut setup](app/README.md#быстрое-сохранение).
 
 The full command reference lives in [`cli/README.md`](cli/README.md)
 (currently in Russian).

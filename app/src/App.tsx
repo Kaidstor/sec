@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { Dices, Link2, Plus, Search, Send, Settings } from "lucide-react";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { SecretList } from "./components/SecretList";
 import { UpdateToast } from "./components/UpdateToast";
 import { WhatsNewDialog } from "./components/WhatsNewDialog";
@@ -12,11 +13,13 @@ import { isKey } from "./lib/keys";
 import { initUpdater } from "./lib/updater";
 import { isMac } from "./lib/platform";
 import { plural } from "./lib/plural";
+import { KEY_RE, PROJ_RE } from "./lib/sec";
 import { dragWindow, onWindowFocus } from "./lib/window";
 import { useApp } from "./store";
 
 export default function App() {
-  const { refresh, loading, filter, setFilter, toast, dialog, openDialog } = useApp();
+  const { refresh, loading, filter, setFilter, toast, dialog, confirm, openDialog, showToast } = useApp();
+  const [addRequest, setAddRequest] = useState<{ path: string | null } | null>(null);
 
   useEffect(() => {
     void refresh();
@@ -41,8 +44,47 @@ export default function App() {
     // Фокус ставим только после показа окна: скрытый вебвью его не удержит.
     void invoke("reveal_main_window")
       .catch(() => {})
-      .finally(() => document.getElementById("search")?.focus());
+      .finally(() => {
+        if (!useApp.getState().dialog) document.getElementById("search")?.focus();
+      });
   }, []);
+
+  useEffect(() => {
+    if (!isMac) return;
+    let active = true;
+    const readRequest = async () => {
+      if (!active) return;
+      try {
+        const request = await invoke<{ path: string | null } | null>("take_add_request");
+        if (active && request) setAddRequest(request);
+      } catch {
+        if (active) showToast("Не удалось открыть ссылку sec", "error");
+      }
+    };
+    const subscription = getCurrentWebviewWindow().listen("sec:add-request", () => void readRequest());
+    void subscription.then(readRequest).catch(() => {
+      if (active) showToast("Не удалось подключить ссылки sec", "error");
+    });
+    return () => {
+      active = false;
+      void subscription.then((unlisten) => unlisten()).catch(() => {});
+    };
+  }, [showToast]);
+
+  useEffect(() => {
+    if (!addRequest || dialog || confirm) return;
+    setAddRequest(null);
+    if (addRequest.path === null) {
+      openDialog({ type: "add" });
+      return;
+    }
+    const [project, key, extra] = addRequest.path.split("/");
+    if (!project || !key || extra !== undefined || !PROJ_RE.test(project) || !KEY_RE.test(key)) {
+      showToast("В ссылке sec укажи путь в формате проект/КЛЮЧ", "error");
+      return;
+    }
+    openDialog({ type: "add", project, key });
+  }, [addRequest, confirm, dialog, openDialog, showToast]);
 
   // ⌘F/⌘K — в поиск, ⌘N — новый секрет, ⌘R — обновить, ⌘, — настройки
   useEffect(() => {
@@ -139,7 +181,7 @@ export default function App() {
         </button>
       </footer>
 
-      {dialog?.type === "add" && <AddSecretDialog initialProject={dialog.project} />}
+      {dialog?.type === "add" && <AddSecretDialog initialProject={dialog.project} initialKey={dialog.key} />}
       {dialog?.type === "generate" && <GenerateSecretDialog initialProject={dialog.project} />}
       {dialog?.type === "edit" && <EditSecretDialog project={dialog.project} entry={dialog.entry} />}
       {dialog?.type === "history" && <HistoryDialog project={dialog.project} entry={dialog.entry} />}

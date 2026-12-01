@@ -77,6 +77,9 @@ just install          # go install в ~/go/bin → прямой вызов `sec`
 sec set <proj>/<KEY>                 # сохранить: скрытый ввод (дважды)
 sec set <proj>/<KEY> --clipboard     # взять значение из буфера обмена
 sec set <proj>/<KEY> --clipboard --clear   # …и очистить буфер после
+sec capture                         # буфер → tmp/val, прежнее значение в истории
+sec capture --path TOKEN            # буфер → tmp/TOKEN
+sec capture --path bot@prod/TOKEN --clear  # свой адрес, очистить буфер после записи
 cat token.txt | sec set <proj>/<KEY> # из stdin / файла
 sec set <proj>/<KEY> --from-file <f> # файл как есть: сертификат/ключ (бинарные — в base64, лимит 4 МиБ)
 sec gen <proj>/<KEY> [--len 32] [--symbols] [--clip]  # сгенерировать, не показывая

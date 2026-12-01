@@ -5,7 +5,7 @@ import { SecretEntry, SecretStore, listSecrets } from "./lib/sec";
 export type Toast = { message: string; kind: "info" | "success" | "error" };
 
 export type Dialog =
-  | { type: "add"; project?: string }
+  | { type: "add"; project?: string; key?: string }
   | { type: "generate"; project?: string }
   | { type: "edit"; project: string; entry: SecretEntry }
   | { type: "history"; project: string; entry: SecretEntry }

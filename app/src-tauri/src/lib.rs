@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tauri::Manager;
 
+mod deep_link;
 #[cfg(target_os = "macos")]
 mod native_clipboard;
 
@@ -275,6 +276,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(deep_link::PendingAdd::default())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -308,7 +310,8 @@ pub fn run() {
             cli_install,
             upgrade_cli,
             reveal_main_window,
-            relaunch_app
+            relaunch_app,
+            deep_link::take_add_request
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -331,8 +334,10 @@ pub fn run() {
         .expect("error while running tauri application")
         .run(|_app, _event| {
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { .. } = _event {
-                reveal_window(_app);
+            match _event {
+                tauri::RunEvent::Reopen { .. } => reveal_window(_app),
+                tauri::RunEvent::Opened { urls } => deep_link::open(_app, &urls),
+                _ => {}
             }
         });
 }

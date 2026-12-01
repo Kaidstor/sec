@@ -287,6 +287,7 @@ Credential Manager (fallback: env SEC_KEY / файл).
 Использование:
   sec set <proj>/<KEY>                 сохранить (скрытый ввод, дважды)
   sec set <proj>/<KEY> --clipboard     взять значение из буфера обмена
+  sec capture [--path <proj>/<KEY>] [--clear]  сохранить буфер (по умолчанию в tmp/val)
   cat token.txt | sec set <proj>/<KEY> значение из stdin
   sec set <proj>/<KEY> --from-file <f> сохранить файл (сертификат/ключ; бинарные — в base64, лимит 4 МиБ)
   sec gen <proj>/<KEY> [--len 32]      сгенерировать и сохранить, не показывая
@@ -570,6 +571,8 @@ func dispatch(args []string) int {
 		return versionCommand(args[1:])
 	case "set":
 		return setCommand(args[1:])
+	case "capture":
+		return captureCommand(args[1:])
 	case "gen", "generate":
 		return genCommand(args[1:])
 	case "get":

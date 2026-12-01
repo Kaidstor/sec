@@ -17,6 +17,34 @@ OTP и специальные флаги используют CLI с прежн�
 - Для share — настроенный сервер ссылок (`sec share setup <url>` или
   `SEC_SHARE_URL`/`SEC_SHARE_TOKEN`).
 
+## Быстрое сохранение
+
+Скопируй значение и вызови `sec capture`. Команда обновит `tmp/val`, а прежнее
+значение останется в истории (`sec undo tmp@/val`). Пустой буфер не перезаписывает
+ключ. Для другого адреса передай `--path`, для очистки буфера после записи —
+`--clear`.
+
+```sh
+sec capture
+sec capture --path TOKEN              # tmp/TOKEN
+sec capture --path bot@prod/TOKEN      # свой проект и профиль
+```
+
+На macOS в «Командах» (Shortcuts) создай команду с действием **Run Shell Script**
+и назначь ей сочетание клавиш в сведениях о команде. Укажи полный путь к CLI,
+например `/opt/homebrew/bin/sec capture`. В Raycast то же действие можно
+вызвать через Script Command и назначить ему Hotkey в настройках Raycast.
+
+Для ручного ввода открой `sec://add` из «Команд», Raycast или терминала.
+В `path` можно указать проект и ключ для предзаполнения формы. Запись произойдёт
+при нажатии «Сохранить».
+
+```sh
+open 'sec://add'
+open 'sec://add?path=tmp/TOKEN'
+open 'sec://add?path=bot%40prod%2FTOKEN'
+```
+
 ## Разработка
 
 ```sh

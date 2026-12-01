@@ -19,7 +19,7 @@ import (
 // completionSubcommands — подкоманды, предлагаемые первым словом (без скрытых
 // __complete/__clearclip и без алиасов — только канонические имена).
 var completionSubcommands = []string{
-	"set", "gen", "get", "verify", "history", "undo", "redo", "forget",
+	"set", "capture", "gen", "get", "verify", "history", "undo", "redo", "forget",
 	"meta", "otp", "ls", "find", "diff", "mv", "cp", "link", "unlink", "extend",
 	"rm", "run", "export", "deploy", "import", "push", "check", "scan", "redact",
 	"render", "share", "stale", "doctor", "backup", "restore", "sync", "rekey",
@@ -61,6 +61,7 @@ var completionFlags = map[string][]string{
 	"migrate": {"--to-v2"},
 	"skills":  {"--target", "--dir", "--link", "--force"},
 	"set":     {"--clipboard", "--clear", "--stdin", "--from-file", "--note", "--kind", "--override"},
+	"capture": {"--path", "--clear"},
 	"gen":     {"--len", "--symbols", "--clip", "--note", "--kind"},
 	"get":     {"--clip", "--peek", "--fingerprint", "--once", "--prev", "--clear-after", "--out"},
 	"meta":    {"--note", "--kind", "--rotate-url", "--rotate-every", "--expires"},

@@ -24,6 +24,32 @@ import (
 // памяти и JSON, история держит до 5 версий — большие блобы его раздуют.
 const maxFileSecret = 4 << 20
 
+func captureCommand(args []string) int {
+	fs := newFlagSet("capture")
+	path := fs.String("path", "tmp/val", "куда сохранить: <proj>/<KEY> или <KEY> для проекта tmp")
+	clear := fs.Bool("clear", false, "очистить буфер после сохранения")
+	_ = fs.Parse(args)
+	if fs.NArg() != 0 {
+		return fail(2, kindUsage, "sec capture [--path <proj>/<KEY>] [--clear]")
+	}
+	project, key, full := strings.Cut(*path, "/")
+	if !full {
+		project, key = "tmp", *path
+	}
+	base, _, explicit := splitProfile(project)
+	if !projRe.MatchString(base) || !keyRe.MatchString(key) {
+		return fail(2, kindUsage, "--path: укажи <proj>/<KEY> или <KEY> для проекта tmp")
+	}
+	if !explicit {
+		project += "@" // .sec не должен менять адрес горячей клавиши
+	}
+	setArgs := []string{project + "/" + key, "--clipboard"}
+	if *clear {
+		setArgs = append(setArgs, "--clear")
+	}
+	return setCommand(setArgs)
+}
+
 func setCommand(args []string) int {
 	ref, rest := splitArgs(args)
 	fs := newFlagSet("set")

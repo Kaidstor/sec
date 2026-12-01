@@ -7,14 +7,16 @@ function ProjectInput({
   value,
   onChange,
   projects,
+  autoFocus,
 }: {
   value: string;
   onChange: (v: string) => void;
   projects: string[];
+  autoFocus?: boolean;
 }) {
   return (
     <>
-      <Input list="sec-projects" placeholder="проект (например whois или bot@prod)" value={value} onChange={(e) => onChange(e.target.value)} />
+      <Input autoFocus={autoFocus} list="sec-projects" placeholder="проект (например whois или bot@prod)" value={value} onChange={(e) => onChange(e.target.value)} />
       <datalist id="sec-projects">
         {projects.map((p) => (
           <option key={p} value={p} />
@@ -24,11 +26,11 @@ function ProjectInput({
   );
 }
 
-export function AddSecretDialog({ initialProject }: { initialProject?: string }) {
+export function AddSecretDialog({ initialProject, initialKey }: { initialProject?: string; initialKey?: string }) {
   const { data, openDialog, showToast, rememberProject, refresh } = useApp();
   const projects = Object.keys(data ?? {}).sort();
   const [project, setProject] = useState(initialProject ?? "");
-  const [key, setKey] = useState("");
+  const [key, setKey] = useState(initialKey ?? "");
   const [value, setValue] = useState("");
   const [valueRepeat, setValueRepeat] = useState("");
   const [note, setNote] = useState("");
@@ -68,13 +70,13 @@ export function AddSecretDialog({ initialProject }: { initialProject?: string })
     <Dialog title="Добавить секрет" onClose={close}>
       <div className="flex flex-col gap-3">
         <Field label="Проект">
-          <ProjectInput value={project} onChange={setProject} projects={projects} />
+          <ProjectInput autoFocus={!initialProject} value={project} onChange={setProject} projects={projects} />
         </Field>
         <Field label="Ключ">
-          <Input autoFocus={!!initialProject} placeholder="API_TOKEN" className="font-mono" value={key} onChange={(e) => setKey(e.target.value)} />
+          <Input autoFocus={!!initialProject && !initialKey} placeholder="API_TOKEN" className="font-mono" value={key} onChange={(e) => setKey(e.target.value)} />
         </Field>
         <Field label="Значение">
-          <Input type="password" placeholder="секрет" value={value} onChange={(e) => setValue(e.target.value)} />
+          <Input autoFocus={!!initialKey} type="password" placeholder="секрет" value={value} onChange={(e) => setValue(e.target.value)} />
         </Field>
         <Field label="Повтори значение">
           <Input type="password" placeholder="ещё раз" value={valueRepeat} onChange={(e) => setValueRepeat(e.target.value)} />
