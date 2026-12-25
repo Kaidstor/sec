@@ -31,3 +31,15 @@ func syncDir(dir string) error {
 	defer d.Close()
 	return d.Sync()
 }
+
+type fileIdentity struct {
+	dev uint64
+	ino uint64
+}
+
+func fileIDOf(fi os.FileInfo) fileIdentity {
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return fileIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino)}
+	}
+	return fileIdentity{dev: uint64(fi.ModTime().UnixNano()), ino: uint64(fi.Size())}
+}

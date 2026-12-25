@@ -22,7 +22,9 @@ package store
 // осталось ссылок: читатель со старым снимком их ещё видит (WAL).
 
 import (
+	"bytes"
 	"context"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"database/sql"
@@ -56,11 +58,25 @@ CREATE TABLE sec_payload (id TEXT PRIMARY KEY, blob BLOB NOT NULL) STRICT;
 var bg = context.Background()
 
 type sqlStore struct {
-	db   *sql.DB
-	conn *sql.Conn
-	key  []byte // ключ, которым читаются каталог и payload этого снимка
-	sid  []byte
-	inTx bool
+	db       *sql.DB
+	conn     *sql.Conn
+	key      []byte      // ключ, которым читаются каталог и payload этого снимка
+	aead     cipher.AEAD // кэш XChaCha20-Poly1305 для key
+	sid      []byte
+	inTx     bool
+	knownIDs map[string]struct{} // id payload из прочитанного каталога (для gc без SELECT id)
+}
+
+func (d *sqlStore) aeadFor(key []byte) (cipher.AEAD, error) {
+	if d.aead != nil && bytes.Equal(d.key, key) {
+		return d.aead, nil
+	}
+	return chacha20poly1305.NewX(key)
+}
+
+func (d *sqlStore) setKey(key []byte, aead cipher.AEAD) {
+	d.key = key
+	d.aead = aead
 }
 
 type catVersion struct {
@@ -85,7 +101,10 @@ type catalog struct {
 
 // errNotSQLite — файл по пути уже не SQLite (стор только что заменили
 // обратной миграцией): открытие повторяется с определения формата.
-var errNotSQLite = errors.New("файл стора сменил формат во время открытия")
+var (
+	errNotSQLite      = errors.New("файл стора сменил формат во время открытия")
+	errMissingPayload = errors.New("значения нет в хранилище")
+)
 
 func sqliteDSN(p string, create bool) string {
 	abs, err := filepath.Abs(p)
@@ -181,7 +200,11 @@ func (d *sqlStore) readCatalog(key []byte) (*Store, error) {
 	if err := d.conn.QueryRowContext(bg, "SELECT blob FROM sec_catalog WHERE id = 1").Scan(&blob); err != nil {
 		return nil, sqlErr("чтение каталога", err)
 	}
-	pt, err := openBox(key, d.aad("catalog", ""), blob)
+	aead, err := d.aeadFor(key)
+	if err != nil {
+		return nil, err
+	}
+	pt, err := openWithAEAD(aead, d.aad("catalog", ""), blob)
 	if err != nil {
 		return nil, errBadKey
 	}
@@ -189,7 +212,8 @@ func (d *sqlStore) readCatalog(key []byte) (*Store, error) {
 	if err := json.Unmarshal(pt, &cat); err != nil {
 		return nil, fmt.Errorf("каталог хранилища повреждён: %w", err)
 	}
-	d.key = key
+	d.setKey(key, aead)
+	known := make(map[string]struct{}, len(cat.Projects)*2)
 	st := &Store{Version: storeVersion, Projects: make(map[string]map[string]Secret, len(cat.Projects)), Extends: cat.Extends}
 	for p, keys := range cat.Projects {
 		if keys == nil {
@@ -198,28 +222,32 @@ func (d *sqlStore) readCatalog(key []byte) (*Store, error) {
 		}
 		out := make(map[string]Secret, len(keys))
 		for k, s := range keys {
-			out[k] = Secret{Val: d.lazy(s.catVersion), Enc: s.Enc, Ref: s.Ref, UpdatedAt: s.UpdatedAt,
-				History: d.lazyVersions(s.History), RedoStack: d.lazyVersions(s.Redo), Meta: s.Meta}
+			out[k] = Secret{Val: d.lazy(s.catVersion, known), Enc: s.Enc, Ref: s.Ref, UpdatedAt: s.UpdatedAt,
+				History: d.lazyVersions(s.History, known), RedoStack: d.lazyVersions(s.Redo, known), Meta: s.Meta}
 		}
 		st.Projects[p] = out
 	}
+	d.knownIDs = known
 	return st, nil
 }
 
-func (d *sqlStore) lazy(v catVersion) Value {
+func (d *sqlStore) lazy(v catVersion, known map[string]struct{}) Value {
 	if v.ID == "" {
 		return Text("")
+	}
+	if known != nil {
+		known[v.ID] = struct{}{}
 	}
 	return Value{id: v.ID, info: v.Info, src: d}
 }
 
-func (d *sqlStore) lazyVersions(vs []catVersion) []Version {
+func (d *sqlStore) lazyVersions(vs []catVersion, known map[string]struct{}) []Version {
 	if vs == nil {
 		return nil
 	}
 	out := make([]Version, len(vs))
 	for i, v := range vs {
-		out[i] = Version{d.lazy(v), v.Enc, v.UpdatedAt}
+		out[i] = Version{d.lazy(v, known), v.Enc, v.UpdatedAt}
 	}
 	return out
 }
@@ -231,19 +259,167 @@ func (d *sqlStore) load(v Value) (string, error) {
 	var blob []byte
 	err := d.conn.QueryRowContext(bg, "SELECT blob FROM sec_payload WHERE id = ?", v.id).Scan(&blob)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", fmt.Errorf("значения нет в хранилище (payload %s) — стор повреждён, восстанови из бэкапа", v.id)
+		return "", fmt.Errorf("%w (payload %s) — стор повреждён, восстанови из бэкапа", errMissingPayload, v.id)
 	}
 	if err != nil {
 		return "", sqlErr("чтение значения", err)
 	}
-	pt, err := openBox(d.key, d.aad("payload", v.id), blob)
+	aead, err := d.aeadFor(d.key)
+	if err != nil {
+		return "", err
+	}
+	pt, err := openWithAEAD(aead, d.aad("payload", v.id), blob)
 	if err != nil {
 		return "", fmt.Errorf("payload %s не расшифровался — повреждён или подменён", v.id)
 	}
-	if len(pt) != v.info.Len || !hmac.Equal(infoOf(string(pt), d.key).Sum, v.info.Sum) {
+	if len(pt) != v.info.Len || !hmac.Equal(hmacSumBytes(pt, d.key), v.info.Sum) {
 		return "", fmt.Errorf("payload %s не совпал с каталогом — стор повреждён", v.id)
 	}
 	return string(pt), nil
+}
+
+// preload расшифровывает все нужные payload стора одним проходом (вместо N+1 SELECT)
+// и заполняет Value{text, loaded: true} прямо в st.Projects.
+func (d *sqlStore) preload(st *Store, opts PreloadOptions) error {
+	if !d.inTx {
+		return errors.New("снимок хранилища уже закрыт — значения не прочитаны (внутренняя ошибка sec)")
+	}
+	infos := make(map[string]valueInfo)
+	hasSkipped := false
+	collectVal := func(v Value, enc string) {
+		if v.loaded || v.id == "" || v.src != d {
+			return
+		}
+		if enc == EncB64 && (opts.SkipBinary || (opts.MaxBinaryBytes > 0 && v.info.Len > opts.MaxBinaryBytes)) {
+			hasSkipped = true
+			return
+		}
+		infos[v.id] = v.info
+	}
+	for _, keys := range st.Projects {
+		for _, s := range keys {
+			collectVal(s.Val, s.Enc)
+			if opts.IncludeHistory {
+				for _, h := range s.History {
+					collectVal(h.Val, h.Enc)
+				}
+			} else if len(s.History) > 0 {
+				hasSkipped = true
+			}
+			if opts.IncludeRedo {
+				for _, r := range s.RedoStack {
+					collectVal(r.Val, r.Enc)
+				}
+			} else if len(s.RedoStack) > 0 {
+				hasSkipped = true
+			}
+		}
+	}
+	if len(infos) == 0 {
+		return nil
+	}
+
+	aead, err := d.aeadFor(d.key)
+	if err != nil {
+		return err
+	}
+	decoded := make(map[string]string, len(infos))
+	scanRows := func(rows *sql.Rows) error {
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			var blob []byte
+			if err := rows.Scan(&id, &blob); err != nil {
+				return sqlErr("чтение значений", err)
+			}
+			info, ok := infos[id]
+			if !ok {
+				continue
+			}
+			pt, err := openWithAEAD(aead, d.aad("payload", id), blob)
+			if err != nil {
+				return fmt.Errorf("payload %s не расшифровался — повреждён или подменён", id)
+			}
+			if len(pt) != info.Len || !hmac.Equal(hmacSumBytes(pt, d.key), info.Sum) {
+				return fmt.Errorf("payload %s не совпал с каталогом — стор повреждён", id)
+			}
+			decoded[id] = string(pt)
+		}
+		return rows.Err()
+	}
+
+	if hasSkipped {
+		// В сторе есть бинарные файлы, которые пропускаем: читаем только нужные id,
+		// чтобы не тащить сотни мегабайт бинарных блобов с диска.
+		ids := make([]string, 0, len(infos))
+		for id := range infos {
+			ids = append(ids, id)
+		}
+		const batch = 500
+		for i := 0; i < len(ids); i += batch {
+			end := i + batch
+			if end > len(ids) {
+				end = len(ids)
+			}
+			chunk := ids[i:end]
+			args := make([]any, len(chunk))
+			var ph strings.Builder
+			for j, id := range chunk {
+				if j > 0 {
+					ph.WriteByte(',')
+				}
+				ph.WriteByte('?')
+				args[j] = id
+			}
+			rows, err := d.conn.QueryContext(bg, "SELECT id, blob FROM sec_payload WHERE id IN ("+ph.String()+")", args...)
+			if err != nil {
+				return sqlErr("чтение значений", err)
+			}
+			if err := scanRows(rows); err != nil {
+				return err
+			}
+		}
+	} else {
+		rows, err := d.conn.QueryContext(bg, "SELECT id, blob FROM sec_payload")
+		if err != nil {
+			return sqlErr("чтение значений", err)
+		}
+		if err := scanRows(rows); err != nil {
+			return err
+		}
+	}
+
+	if len(decoded) != len(infos) {
+		for id := range infos {
+			if _, ok := decoded[id]; !ok {
+				return fmt.Errorf("значения нет в хранилище (payload %s) — стор повреждён, восстанови из бэкапа", id)
+			}
+		}
+	}
+
+	applyVal := func(v Value) Value {
+		if v.loaded || v.id == "" || v.src != d {
+			return v
+		}
+		if text, ok := decoded[v.id]; ok {
+			return Text(text)
+		}
+		return v
+	}
+	for p, keys := range st.Projects {
+		for k, s := range keys {
+			s.Val = applyVal(s.Val)
+			for i := range s.History {
+				s.History[i].Val = applyVal(s.History[i].Val)
+			}
+			for i := range s.RedoStack {
+				s.RedoStack[i].Val = applyVal(s.RedoStack[i].Val)
+			}
+			keys[k] = s
+		}
+		st.Projects[p] = keys
+	}
+	return nil
 }
 
 func (d *sqlStore) aad(role, id string) []byte {
@@ -280,7 +456,12 @@ func (d *sqlStore) create(key []byte) error {
 	if _, err := d.conn.ExecContext(bg, "INSERT INTO sec_meta(name, value) VALUES ('store_id', ?)", d.sid); err != nil {
 		return sqlErr("создание", err)
 	}
-	d.key = key
+	aead, err := d.aeadFor(key)
+	if err != nil {
+		return err
+	}
+	d.setKey(key, aead)
+	d.knownIDs = map[string]struct{}{}
 	return nil
 }
 
@@ -291,6 +472,10 @@ func (d *sqlStore) create(key []byte) error {
 func (d *sqlStore) commit(st *Store, key []byte, rewrite bool) error {
 	if !d.inTx {
 		return errors.New("транзакция записи не открыта (внутренняя ошибка sec)")
+	}
+	aead, err := d.aeadFor(key)
+	if err != nil {
+		return err
 	}
 	keep := map[string]bool{}
 	persist := func(v Value, enc, at string) (catVersion, error) {
@@ -312,7 +497,7 @@ func (d *sqlStore) commit(st *Store, key []byte, rewrite bool) error {
 			return cv, err
 		}
 		cv.ID, cv.Info = hex.EncodeToString(id), infoOf(text, key)
-		box, err := sealBox(key, d.aad("payload", cv.ID), []byte(text))
+		box, err := sealWithAEAD(aead, d.aad("payload", cv.ID), []byte(text))
 		if err != nil {
 			return cv, err
 		}
@@ -371,7 +556,7 @@ func (d *sqlStore) commit(st *Store, key []byte, rewrite bool) error {
 	if err != nil {
 		return err
 	}
-	box, err := sealBox(key, d.aad("catalog", ""), pt)
+	box, err := sealWithAEAD(aead, d.aad("catalog", ""), pt)
 	if err != nil {
 		return err
 	}
@@ -383,33 +568,49 @@ func (d *sqlStore) commit(st *Store, key []byte, rewrite bool) error {
 		return sqlErr("коммит", err)
 	}
 	d.inTx = false
-	d.key = key
+	d.setKey(key, aead)
+	known := make(map[string]struct{}, len(keep))
+	for id := range keep {
+		known[id] = struct{}{}
+	}
+	d.knownIDs = known
 	return nil
 }
 
 // gc удаляет payload, на которые не ссылается новый каталог, и отдаёт
 // освободившееся место файлу, когда его набралось заметно.
 func (d *sqlStore) gc(keep map[string]bool) error {
-	rows, err := d.conn.QueryContext(bg, "SELECT id FROM sec_payload")
-	if err != nil {
-		return sqlErr("сборка мусора", err)
-	}
 	var drop []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
+	if d.knownIDs != nil {
+		for id := range d.knownIDs {
+			if !keep[id] {
+				drop = append(drop, id)
+			}
+		}
+	} else {
+		rows, err := d.conn.QueryContext(bg, "SELECT id FROM sec_payload")
+		if err != nil {
 			return sqlErr("сборка мусора", err)
 		}
-		if !keep[id] {
-			drop = append(drop, id)
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return sqlErr("сборка мусора", err)
+			}
+			if !keep[id] {
+				drop = append(drop, id)
+			}
+		}
+		if err := rows.Close(); err != nil {
+			return sqlErr("сборка мусора", err)
+		}
+		if err := rows.Err(); err != nil {
+			return sqlErr("сборка мусора", err)
 		}
 	}
-	if err := rows.Close(); err != nil {
-		return sqlErr("сборка мусора", err)
-	}
-	if err := rows.Err(); err != nil {
-		return sqlErr("сборка мусора", err)
+	if len(drop) == 0 {
+		return nil
 	}
 	for _, id := range drop {
 		if _, err := d.conn.ExecContext(bg, "DELETE FROM sec_payload WHERE id = ?", id); err != nil {
@@ -428,11 +629,7 @@ func (d *sqlStore) gc(keep map[string]bool) error {
 	return nil
 }
 
-func sealBox(key, aad, pt []byte) ([]byte, error) {
-	aead, err := chacha20poly1305.NewX(key)
-	if err != nil {
-		return nil, err
-	}
+func sealWithAEAD(aead cipher.AEAD, aad, pt []byte) ([]byte, error) {
 	nonce := make([]byte, aead.NonceSize(), aead.NonceSize()+len(pt)+aead.Overhead())
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
@@ -440,14 +637,26 @@ func sealBox(key, aad, pt []byte) ([]byte, error) {
 	return aead.Seal(nonce, nonce, pt, aad), nil
 }
 
-func openBox(key, aad, box []byte) ([]byte, error) {
-	aead, err := chacha20poly1305.NewX(key)
-	if err != nil {
-		return nil, err
-	}
+func openWithAEAD(aead cipher.AEAD, aad, box []byte) ([]byte, error) {
 	if len(box) < aead.NonceSize()+aead.Overhead() {
 		return nil, errors.New("короткий блоб")
 	}
 	n := aead.NonceSize()
 	return aead.Open(nil, box[:n], box[n:], aad)
+}
+
+func sealBox(key, aad, pt []byte) ([]byte, error) {
+	aead, err := chacha20poly1305.NewX(key)
+	if err != nil {
+		return nil, err
+	}
+	return sealWithAEAD(aead, aad, pt)
+}
+
+func openBox(key, aad, box []byte) ([]byte, error) {
+	aead, err := chacha20poly1305.NewX(key)
+	if err != nil {
+		return nil, err
+	}
+	return openWithAEAD(aead, aad, box)
 }

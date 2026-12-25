@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { KEY_RE, PROJ_RE, KINDS, SecretEntry, dupeHint, keyArgs, runSec, runSecFull } from "../../lib/sec";
 import { useApp } from "../../store";
 import { Button, Dialog, Field, Input, Select } from "../ui";
@@ -27,8 +27,9 @@ function ProjectInput({
 }
 
 export function AddSecretDialog({ initialProject, initialKey }: { initialProject?: string; initialKey?: string }) {
-  const { data, openDialog, showToast, rememberProject, refresh } = useApp();
-  const projects = Object.keys(data ?? {}).sort();
+  const data = useApp((s) => s.data);
+  const projects = useMemo(() => Object.keys(data ?? {}).sort(), [data]);
+  const { openDialog, showToast, rememberProject, refresh } = useApp.getState();
   const [project, setProject] = useState(initialProject ?? "");
   const [key, setKey] = useState(initialKey ?? "");
   const [value, setValue] = useState("");
@@ -110,8 +111,9 @@ export function AddSecretDialog({ initialProject, initialKey }: { initialProject
 }
 
 export function GenerateSecretDialog({ initialProject }: { initialProject?: string }) {
-  const { data, openDialog, showToast, rememberProject, refresh } = useApp();
-  const projects = Object.keys(data ?? {}).sort();
+  const data = useApp((s) => s.data);
+  const projects = useMemo(() => Object.keys(data ?? {}).sort(), [data]);
+  const { openDialog, showToast, rememberProject, refresh } = useApp.getState();
   const [project, setProject] = useState(initialProject ?? "");
   const [key, setKey] = useState("");
   const [length, setLength] = useState("32");
@@ -184,7 +186,7 @@ export function GenerateSecretDialog({ initialProject }: { initialProject?: stri
 }
 
 export function EditSecretDialog({ project, entry }: { project: string; entry: SecretEntry }) {
-  const { openDialog, showToast, refresh } = useApp();
+  const { openDialog, showToast, refresh } = useApp.getState();
   const ref = `${project}/${entry.key}`;
   const currentNote = entry.meta?.note ?? "";
   const currentKind = entry.meta?.kind ?? "";

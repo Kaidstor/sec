@@ -13,40 +13,74 @@ import (
 	"github.com/kaidstor/sec/internal/store"
 )
 
-type dupeEntry struct{ addr, updatedAt string }
+type dupeEntry struct{ proj, key, addr, updatedAt string }
 
 // dupeHints — по строке на каждое значение из written, уже лежащее в сторе под
 // другим адресом. Группа одинаковых значений внутри одной записи (import
 // пачкой) даёт одну строку, а не пару зеркальных.
 func dupeHints(st *store.Store, mkey []byte, proj string, written []string) []string {
+	if len(written) == 0 {
+		return nil
+	}
 	// Enc входит в ключ группы: текст, совпавший с base64-представлением
 	// бинарного файла, — не дубль.
-	groups := map[string][]dupeEntry{}
-	fpOf := map[string]string{}
-	for _, p := range store.SortedKeys(st.Projects) {
-		for _, k := range store.SortedKeys(st.Projects[p]) {
-			s := st.Projects[p][k]
+	projKeys := st.Projects[proj]
+	targetFPs := make(map[string]bool, len(written))
+	fpOf := make(map[string]string, len(written))
+	for _, k := range written {
+		s, ok := projKeys[k]
+		if !ok || s.Ref != "" {
+			continue
+		}
+		fp := s.Enc + "\x00" + s.Val.Fingerprint(mkey)
+		fpOf[proj+"/"+k] = fp
+		targetFPs[fp] = true
+	}
+	if len(targetFPs) == 0 {
+		return nil
+	}
+
+	groups := make(map[string][]dupeEntry, len(targetFPs))
+	for p, keys := range st.Projects {
+		for k, s := range keys {
 			if s.Ref != "" {
 				continue // у ссылки нет собственного значения
 			}
 			fp := s.Enc + "\x00" + s.Val.Fingerprint(mkey)
-			groups[fp] = append(groups[fp], dupeEntry{p + "/" + k, s.UpdatedAt})
-			fpOf[p+"/"+k] = fp
+			if !targetFPs[fp] {
+				continue
+			}
+			groups[fp] = append(groups[fp], dupeEntry{proj: p, key: k, addr: p + "/" + k, updatedAt: s.UpdatedAt})
 		}
 	}
 
 	var hints []string
+	var multi map[string]bool
 	covered := map[string]bool{}
-	sort.Strings(written)
-	for _, k := range written {
+	sortedWritten := append([]string(nil), written...)
+	sort.Strings(sortedWritten)
+	for _, k := range sortedWritten {
 		self := proj + "/" + k
 		if covered[self] {
 			continue
 		}
-		group := groups[fpOf[self]]
+		fp, ok := fpOf[self]
+		if !ok {
+			continue
+		}
+		group := groups[fp]
 		if len(group) < 2 {
 			continue
 		}
+		if multi == nil {
+			multi = st.MultiProfileBases()
+		}
+		sort.Slice(group, func(i, j int) bool {
+			if group[i].proj != group[j].proj {
+				return group[i].proj < group[j].proj
+			}
+			return group[i].key < group[j].key
+		})
 		var others []dupeEntry
 		var shown []string
 		for _, e := range group {
@@ -55,11 +89,12 @@ func dupeHints(st *store.Store, mkey []byte, proj string, written []string) []st
 				continue
 			}
 			others = append(others, e)
-			shown = append(shown, st.DisplayRef(e.addr))
+			shown = append(shown, store.DisplayRefWith(e.addr, multi))
 		}
 		sort.Slice(others, func(i, j int) bool { return others[i].updatedAt < others[j].updatedAt })
-		hint := fmt.Sprintf("значение %s уже есть в %s", st.DisplayRef(self), strings.Join(shown, ", "))
-		if cmd := linkHintCmd(st.DisplayRef(self), others); cmd != "" {
+		selfDisp := store.DisplayRefWith(self, multi)
+		hint := fmt.Sprintf("значение %s уже есть в %s", selfDisp, strings.Join(shown, ", "))
+		if cmd := linkHintCmd(selfDisp, others); cmd != "" {
 			hint += " — вместо копии можно ссылку: " + cmd
 		} else {
 			hint += " — вместо копии можно ссылку (sec link)"

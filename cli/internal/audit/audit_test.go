@@ -94,3 +94,63 @@ func TestLegacyArchiveIsRead(t *testing.T) {
 		t.Errorf("audit.jsonl.1 должен попадать в ReadAll: %+v", all)
 	}
 }
+
+func TestCallerNonEmpty(t *testing.T) {
+	if c := Caller(); c == "" {
+		t.Fatal("Caller() вернул пустую строку")
+	}
+}
+
+func TestReadTailChunkBoundariesAndFilter(t *testing.T) {
+	tempStore(t)
+	var b strings.Builder
+	// >40 KiB, пересекаем несколько 16 KiB чанков, включая битую строку и >16 KiB запись
+	longDetail := strings.Repeat("d", 20*1024)
+	b.WriteString(`{"ts":"t0","op":"get","target":"app/HUGE","detail":"` + longDetail + `"}` + "\n")
+	for i := 1; i <= 400; i++ {
+		if i == 200 {
+			b.WriteString("not-json-line\n\n")
+		}
+		target := "other/KEY"
+		if i%10 == 0 {
+			target = "app/K"
+		} else if i%10 == 5 {
+			target = "app@prod/K"
+		} else if i%10 == 3 {
+			target = "app2/K"
+		}
+		b.WriteString(`{"ts":"t` + string(rune('0'+i%10)) + `","op":"get","target":"` + target + `","detail":"idx=` + strings.Repeat("x", 40) + `"}` + "\n")
+	}
+	b.WriteString(`{"ts":"last","op":"set","target":"app","detail":"final"}`) // без завершающего \n
+	if err := os.WriteFile(Path(), []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got := ReadTail(5, "")
+	if len(got) != 5 || got[4].TS != "last" || got[4].Target != "app" {
+		t.Fatalf("ReadTail(5, ''): %+v", got)
+	}
+
+	filtered := ReadTail(3, "app")
+	if len(filtered) != 3 {
+		t.Fatalf("ReadTail(3, 'app'): len=%d %+v", len(filtered), filtered)
+	}
+	for _, e := range filtered {
+		if e.Target == "app2/K" || e.Target == "other/KEY" {
+			t.Errorf("лишняя запись прошла фильтр app: %+v", e)
+		}
+	}
+	if filtered[2].Target != "app" || filtered[1].Target != "app/K" || filtered[0].Target != "app@prod/K" {
+		t.Errorf("неверный порядок/состав ReadTail(3, 'app'): %+v", filtered)
+	}
+
+	allApp := ReadTail(0, "app")
+	if len(allApp) != 82 || allApp[0].Target != "app/HUGE" || allApp[len(allApp)-1].Target != "app" {
+		t.Fatalf("ReadTail(0, 'app'): len=%d first=%+v last=%+v", len(allApp), allApp[0].Target, allApp[len(allApp)-1].Target)
+	}
+	// >16 KiB строка на самом старте файла тоже читается обратным проходом
+	allTail := ReadTail(100, "app")
+	if len(allTail) != 82 || allTail[0].Target != "app/HUGE" {
+		t.Fatalf("ReadTail(100, 'app') потерял >16 KiB строку: len=%d first=%+v", len(allTail), allTail[0].Target)
+	}
+}

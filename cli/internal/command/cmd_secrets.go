@@ -66,12 +66,15 @@ func setCommand(args []string) int {
 	proj, key := resolveKeyRef(ref, fs, "sec set <proj>/<KEY> (или просто <KEY> внутри папки проекта)")
 
 	// ссылку/наследование не редактируем — предупреждаем до ввода, чтобы не тратить набор впустую
-	if st0, _, _, err := store.Open(false); err == nil {
-		mustEditable(st0, proj, key, override)
-		st0.Close() // ввод значения может длиться сколько угодно
+	if fromFile == "" && !fromClip && !fromStdin && !stdinPiped() {
+		if st0, _, _, err := store.Open(false); err == nil {
+			mustEditable(st0, proj, key, override)
+			st0.Close() // ввод значения может длиться сколько угодно
+		}
 	}
 
 	var val, enc, fileName, fileMode string
+	var rawLen int
 	var err error
 	src := "скрытый ввод"
 	switch {
@@ -118,7 +121,7 @@ func setCommand(args []string) int {
 		fileMode = fmt.Sprintf("%04o", fi.Mode().Perm())
 		src = "файл " + fileName
 		if isBinaryData(data) {
-			val, enc = base64.StdEncoding.EncodeToString(data), store.EncB64
+			val, enc, rawLen = base64.StdEncoding.EncodeToString(data), store.EncB64, len(data)
 		} else {
 			val = string(data) // текстовый файл — байты как есть, без трима
 		}
@@ -185,10 +188,9 @@ func setCommand(args []string) int {
 	size := fmt.Sprintf("%d символов", len(val))
 	out := map[string]any{"ref": proj + "/" + key, "updated": existed, "chars": len(val)}
 	if enc == store.EncB64 {
-		raw, _ := (store.Secret{Val: store.Text(val), Enc: enc}).Bytes()
-		size = fmt.Sprintf("бинарный файл, %d байт → base64", len(raw))
+		size = fmt.Sprintf("бинарный файл, %d байт → base64", rawLen)
 		delete(out, "chars")
-		out["binary"], out["bytes"] = true, len(raw)
+		out["binary"], out["bytes"] = true, rawLen
 	}
 	fmt.Fprintf(stdout, "%s/%s %s (%s, значение скрыто)\n", proj, key, verb, size)
 	printDupeHints(st, mkey, proj, key)

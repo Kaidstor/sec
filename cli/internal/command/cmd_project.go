@@ -25,6 +25,89 @@ func emptyIfNil(s []string) []string {
 	return s
 }
 
+type lsKeyInfo struct {
+	Key         string      `json:"key"`
+	Ref         string      `json:"ref,omitempty"` // CLI-адрес родителя, если ключ — ссылка
+	Enc         string      `json:"enc,omitempty"` // "b64" — бинарный (файловый) секрет
+	UpdatedAt   string      `json:"updatedAt"`
+	History     int         `json:"history"`
+	Chars       int         `json:"chars"`
+	Fingerprint string      `json:"fingerprint"`
+	Meta        *store.Meta `json:"meta,omitempty"`
+}
+
+func indexProfiles(st *store.Store) (map[string][]string, map[string]bool) {
+	byBase := map[string][]string{}
+	multi := map[string]bool{}
+	for p := range st.Projects {
+		if b, prof := store.BaseAndProfile(p); prof != "" {
+			byBase[b] = append(byBase[b], prof)
+			multi[b] = true
+		}
+	}
+	for b := range byBase {
+		sort.Strings(byBase[b])
+	}
+	return byBase, multi
+}
+
+func buildLSJSON(st *store.Store, mkey []byte, service, profile string, explicitProf bool, filter string) any {
+	profilesByBase, multi := indexProfiles(st)
+	keep := func(name string) bool { return matchFilter(filter, name) }
+	build := func(proj, keyFilter string) []lsKeyInfo {
+		own := st.Projects[proj]
+		out := make([]lsKeyInfo, 0, len(own))
+		for _, k := range store.SortedKeys(own) {
+			if !matchFilter(keyFilter, k) {
+				continue
+			}
+			s := own[k]
+			info := lsKeyInfo{Key: k, Enc: s.Enc, UpdatedAt: s.UpdatedAt, History: len(s.History), Meta: s.Meta}
+			val := s.Val
+			if s.Ref != "" { // ссылка — enc/отпечаток/длина считаем по значению родителя
+				info.Ref = store.DisplayRefWith(s.Ref, multi)
+				if r, _, ok := st.ResolveSecret(proj, k); ok {
+					val, info.Enc = r.Val, r.Enc
+				} else {
+					val = store.Text("") // битая ссылка: длина 0 и отпечаток пустого, как раньше
+				}
+			}
+			if info.Enc == store.EncB64 {
+				info.Chars = val.DecodedLen() // размер исходных байт, а не длина base64-текста
+			} else {
+				info.Chars = val.Chars()
+			}
+			info.Fingerprint = val.Fingerprint(mkey)
+			out = append(out, info)
+		}
+		return out
+	}
+	switch {
+	case service == "":
+		m := make(map[string][]lsKeyInfo, len(st.Projects))
+		for p := range st.Projects {
+			base, _ := store.BaseAndProfile(p)
+			if !keep(base) {
+				continue
+			}
+			m[p] = build(p, "")
+		}
+		return m
+	case !explicitProf && len(profilesByBase[service]) > 0:
+		profs := profilesByBase[service]
+		m := make(map[string][]lsKeyInfo, len(profs))
+		for _, prof := range profs {
+			if !keep(prof) {
+				continue
+			}
+			m[prof] = build(store.ProjKey(service, prof), "")
+		}
+		return m
+	default:
+		return build(store.ProjKey(service, profile), filter)
+	}
+}
+
 func lsCommand(args []string) int {
 	service, rest := splitArgs(args)
 	fs := newFlagSet("ls")
@@ -48,91 +131,18 @@ func lsCommand(args []string) int {
 		dieStore(err)
 	}
 
-	// профили сервиса (части после '@' ключей вида service@profile)
-	profilesOf := func(svc string) []string {
-		set := map[string]struct{}{}
-		for p := range st.Projects {
-			if b, prof := store.BaseAndProfile(p); b == svc && prof != "" {
-				set[prof] = struct{}{}
-			}
-		}
-		return store.SortedKeys(set)
+	if asJSON {
+		emit(buildLSJSON(st, mkey, service, profile, explicitProf, filter))
+		return 0
 	}
+
+	profilesByBase, multi := indexProfiles(st)
 
 	// --filter отсекает имена того, что сейчас показываем: проекты, профили
 	// или ключи. Поиск по всему стору разом — отдельная команда sec find.
 	keep := func(name string) bool { return matchFilter(filter, name) }
 	nothingFound := func() int {
 		fmt.Fprintf(stdout, "ничего не найдено по фильтру %q (искать по всему хранилищу: sec find '%s')\n", filter, filter)
-		return 0
-	}
-
-	if asJSON {
-		type keyInfo struct {
-			Key         string      `json:"key"`
-			Ref         string      `json:"ref,omitempty"` // CLI-адрес родителя, если ключ — ссылка
-			Enc         string      `json:"enc,omitempty"` // "b64" — бинарный (файловый) секрет
-			UpdatedAt   string      `json:"updatedAt"`
-			History     int         `json:"history"`
-			Chars       int         `json:"chars"`
-			Fingerprint string      `json:"fingerprint"`
-			Meta        *store.Meta `json:"meta,omitempty"`
-		}
-		// keyFilter пуст в списке проектов (там фильтруются их имена) и равен
-		// --filter, когда показываем ключи конкретного проекта.
-		build := func(proj, keyFilter string) []keyInfo {
-			own := st.Projects[proj]
-			out := []keyInfo{}
-			for _, k := range store.SortedKeys(own) {
-				if !matchFilter(keyFilter, k) {
-					continue
-				}
-				s := own[k]
-				info := keyInfo{Key: k, Enc: s.Enc, UpdatedAt: s.UpdatedAt, History: len(s.History), Meta: s.Meta}
-				val := s.Val
-				if s.Ref != "" { // ссылка — enc/отпечаток/длина считаем по значению родителя
-					info.Ref = st.DisplayRef(s.Ref)
-					if r, _, ok := st.ResolveSecret(proj, k); ok {
-						val, info.Enc = r.Val, r.Enc
-					} else {
-						val = store.Text("") // битая ссылка: длина 0 и отпечаток пустого, как раньше
-					}
-				}
-				if info.Enc == store.EncB64 {
-					info.Chars = val.DecodedLen() // размер исходных байт, а не длина base64-текста
-				} else {
-					info.Chars = val.Chars()
-				}
-				info.Fingerprint = val.Fingerprint(mkey)
-				out = append(out, info)
-			}
-			return out
-		}
-		var v any
-		switch {
-		case service == "":
-			m := map[string][]keyInfo{}
-			for p := range st.Projects {
-				base, _ := store.BaseAndProfile(p)
-				if !keep(base) {
-					continue
-				}
-				m[p] = build(p, "")
-			}
-			v = m
-		case !explicitProf && len(profilesOf(service)) > 0:
-			m := map[string][]keyInfo{}
-			for _, prof := range profilesOf(service) {
-				if !keep(prof) {
-					continue
-				}
-				m[prof] = build(store.ProjKey(service, prof), "")
-			}
-			v = m
-		default:
-			v = build(store.ProjKey(service, profile), filter)
-		}
-		emit(v)
 		return 0
 	}
 
@@ -153,7 +163,7 @@ func lsCommand(args []string) int {
 				continue
 			}
 			shown++
-			if profs := profilesOf(b); len(profs) > 0 {
+			if profs := profilesByBase[b]; len(profs) > 0 {
 				fmt.Fprintf(stdout, "%-24s профили: %s\n", b, strings.Join(profs, ", "))
 			} else {
 				fmt.Fprintf(stdout, "%-24s %d ключ(ей)\n", b, len(st.Projects[b]))
@@ -168,7 +178,7 @@ func lsCommand(args []string) int {
 	// сервис без '@' и с профилями → показать профили (плюс базовый набор,
 	// если он не пуст: без строки "svc@" его не видно за списком профилей)
 	if !explicitProf {
-		if profs := profilesOf(service); len(profs) > 0 {
+		if profs := profilesByBase[service]; len(profs) > 0 {
 			shown := 0
 			if filter == "" && len(st.Projects[service]) > 0 {
 				shown++
@@ -197,7 +207,7 @@ func lsCommand(args []string) int {
 	if parents := st.Extends[sp]; len(parents) > 0 {
 		labels := make([]string, len(parents))
 		for i, p := range parents {
-			labels[i] = st.DisplayProj(p)
+			labels[i] = store.DisplayProjWith(p, multi)
 		}
 		fmt.Fprintf(stdout, "наследует (read-only): %s\n", strings.Join(labels, ", "))
 	}
@@ -211,9 +221,9 @@ func lsCommand(args []string) int {
 		mark := ""
 		switch org {
 		case store.OriginRef:
-			mark = "  → " + st.DisplayRef(source)
+			mark = "  → " + store.DisplayRefWith(source, multi)
 		case store.OriginExtend:
-			mark = "  ⤷ " + st.DisplayRef(source)
+			mark = "  ⤷ " + store.DisplayRefWith(source, multi)
 		}
 		if long {
 			fmt.Fprintf(stdout, "%-32s %s%s\n", k, keyDetails(eff[k]), mark)
@@ -262,6 +272,7 @@ func findCommand(args []string) int {
 		History   int         `json:"history"`
 		Meta      *store.Meta `json:"meta,omitempty"`
 	}
+	multi := st.MultiProfileBases()
 	hits := []hit{}
 	for _, p := range store.SortedKeys(st.Projects) {
 		base, prof := store.BaseAndProfile(p)
@@ -281,10 +292,10 @@ func findCommand(args []string) int {
 				continue
 			}
 			s := st.Projects[p][k]
-			h := hit{Ref: st.DisplayRef(p + "/" + k), Project: base, Profile: prof, Key: k,
+			h := hit{Ref: store.DisplayRefWith(p+"/"+k, multi), Project: base, Profile: prof, Key: k,
 				UpdatedAt: s.UpdatedAt, History: len(s.History), Meta: s.Meta}
 			if s.Ref != "" {
-				h.Link = st.DisplayRef(s.Ref)
+				h.Link = store.DisplayRefWith(s.Ref, multi)
 			}
 			hits = append(hits, h)
 		}
@@ -700,24 +711,25 @@ func logCommand(args []string) int {
 		filter = fs.Arg(0)
 	}
 
-	// По умолчанию — только текущий файл: годовую историю ради двадцати
-	// последних строк парсить незачем.
-	entries := audit.Read()
-	if all {
+	// По умолчанию — только текущий файл с конца: годовую историю и тысячи
+	// ранних строк ради двадцати последних парсить незачем.
+	var entries []audit.Entry
+	if !all {
+		entries = audit.ReadTail(n, filter)
+	} else {
 		entries = audit.ReadAll()
-	}
-	if filter != "" {
-		var out []audit.Entry
-		for _, e := range entries {
-			if e.Target == filter || strings.HasPrefix(e.Target, filter+"/") ||
-				strings.HasPrefix(e.Target, filter+"@") {
-				out = append(out, e)
+		if filter != "" {
+			var out []audit.Entry
+			for _, e := range entries {
+				if audit.MatchesFilter(e.Target, filter) {
+					out = append(out, e)
+				}
 			}
+			entries = out
 		}
-		entries = out
-	}
-	if n > 0 && len(entries) > n {
-		entries = entries[len(entries)-n:]
+		if n > 0 && len(entries) > n {
+			entries = entries[len(entries)-n:]
+		}
 	}
 	if asJSON {
 		if entries == nil {

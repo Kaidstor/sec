@@ -116,6 +116,28 @@ type Store struct {
 	sess *session // nil — стор собран в памяти (тесты, бэкап)
 }
 
+// PreloadOptions задаёт, какие payload нужно расшифровать пакетно.
+type PreloadOptions struct {
+	SkipBinary     bool // не загружать enc=b64
+	MaxBinaryBytes int  // если > 0 (при !SkipBinary): пропускать enc=b64 длиннее этого порога
+	IncludeHistory bool
+	IncludeRedo    bool
+}
+
+// PreloadAll загружает и проверяет все payload SQLite-стора одним запросом
+// вместо N+1 обращений к базе. Для SECSTOR2 и сторов в памяти — no-op.
+func (st *Store) PreloadAll() error {
+	return st.Preload(PreloadOptions{IncludeHistory: true, IncludeRedo: true})
+}
+
+// Preload загружает выбранное подмножество payload SQLite-стора одним проходом.
+func (st *Store) Preload(opts PreloadOptions) error {
+	if st == nil || st.sess == nil || st.sess.db == nil {
+		return nil
+	}
+	return st.sess.db.preload(st, opts)
+}
+
 // project возвращает карту ключей проекта, создавая её при отсутствии.
 func (st *Store) Project(proj string) map[string]Secret {
 	if st.Projects[proj] == nil {
@@ -315,6 +337,39 @@ func splitRef(ref string) (proj, key string, ok bool) {
 	return ref[:i], ref[i+1:], true
 }
 
+// MultiProfileBases возвращает множество базовых сервисов, у которых в сторе
+// есть хотя бы один профиль (service@profile).
+func (st *Store) MultiProfileBases() map[string]bool {
+	m := map[string]bool{}
+	for p := range st.Projects {
+		if b, pr := BaseAndProfile(p); pr != "" {
+			m[b] = true
+		}
+	}
+	return m
+}
+
+// DisplayProjWith — DisplayProj с предвычисленным MultiProfileBases() (O(1)).
+func DisplayProjWith(proj string, multi map[string]bool) string {
+	base, prof := BaseAndProfile(proj)
+	if prof != "" {
+		return proj
+	}
+	if multi[base] {
+		return proj + "@"
+	}
+	return proj
+}
+
+// DisplayRefWith — DisplayRef с предвычисленным MultiProfileBases() (O(1)).
+func DisplayRefWith(ref string, multi map[string]bool) string {
+	proj, key, ok := splitRef(ref)
+	if !ok {
+		return ref
+	}
+	return DisplayProjWith(proj, multi) + "/" + key
+}
+
 // DisplayProj — внутреннее имя проекта как копипастный CLI-адрес. Базовый
 // набор сервиса, у которого в сторе есть профили, печатается явной формой
 // "svc@": голый "svc", вставленный в папке с default из .sec, разрешился бы
@@ -492,10 +547,14 @@ func (st *Store) RemoveExtend(proj, parent string) bool {
 // станут битыми.
 func (st *Store) Referrers(target string) []string {
 	var out []string
+	var multi map[string]bool
 	for _, p := range SortedKeys(st.Projects) {
 		for _, k := range SortedKeys(st.Projects[p]) {
 			if st.Projects[p][k].Ref == target {
-				out = append(out, st.DisplayRef(p+"/"+k))
+				if multi == nil {
+					multi = st.MultiProfileBases()
+				}
+				out = append(out, DisplayRefWith(p+"/"+k, multi))
 			}
 		}
 	}
@@ -506,6 +565,7 @@ func (st *Store) Referrers(target string) []string {
 // проекта proj (для предупреждения перед удалением проекта целиком).
 func (st *Store) ProjectReferrers(proj string) []string {
 	var out []string
+	var multi map[string]bool
 	for _, p := range SortedKeys(st.Projects) {
 		for _, k := range SortedKeys(st.Projects[p]) {
 			s := st.Projects[p][k]
@@ -513,7 +573,10 @@ func (st *Store) ProjectReferrers(proj string) []string {
 				continue
 			}
 			if rp, _, ok := splitRef(s.Ref); ok && rp == proj {
-				out = append(out, st.DisplayRef(p+"/"+k))
+				if multi == nil {
+					multi = st.MultiProfileBases()
+				}
+				out = append(out, DisplayRefWith(p+"/"+k, multi))
 			}
 		}
 	}
@@ -523,10 +586,14 @@ func (st *Store) ProjectReferrers(proj string) []string {
 // extenders — имена проектов, напрямую наследующих от parent.
 func (st *Store) Extenders(parent string) []string {
 	var out []string
+	var multi map[string]bool
 	for _, p := range SortedKeys(st.Extends) {
 		for _, pp := range st.Extends[p] {
 			if pp == parent {
-				out = append(out, st.DisplayProj(p))
+				if multi == nil {
+					multi = st.MultiProfileBases()
+				}
+				out = append(out, DisplayProjWith(p, multi))
 				break
 			}
 		}

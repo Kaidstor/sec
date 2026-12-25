@@ -148,8 +148,7 @@ sec scan --staged
 - **Desktop app** — [`app/`](app/): a Tauri client on top of the CLI
   (search, copy via `--clip`, history, sharing a key or a pack, themes).
   Install: `brew install --cask kaidstor/tap/sec-app` (the CLI comes along
-  as a dependency). There is also a Raycast extension —
-  [`raycast/`](raycast/).
+  as a dependency).
 - **Quick capture** — bind `sec capture` to a global shortcut to save the
   clipboard to `tmp/val`, or set a destination with `--path`. On macOS,
   `sec://add` opens the new-secret form with an optional prefilled path.
@@ -157,18 +156,6 @@ sec scan --staged
 
 The full command reference lives in [`cli/README.md`](cli/README.md)
 (currently in Russian).
-
-## Raycast
-
-[`raycast/`](raycast/README.md) contains a local Raycast extension (a UI
-for humans): search across projects/keys, copying values and TOTP codes to
-the clipboard, adding, editing, and generating secrets. Values never pass
-through the extension — the CLI fills the clipboard itself (`--clip`); the
-UI only ever shows masks, fingerprints, and metadata.
-
-```sh
-cd raycast && npm install && npm run dev   # imports into Raycast, survives Ctrl+C
-```
 
 ## For agents
 

@@ -2,6 +2,9 @@ package command
 
 import (
 	"encoding/base64"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -88,16 +91,19 @@ func TestCollectBinaryValues(t *testing.T) {
 			"TXT": {Val: store.Text("просто текстовое значение")},
 		},
 	}}
-	bins := collectBinaryValues(st, storeScope{minLen: 4})
+	bins, b64s := collectBinaryValues(st, storeScope{minLen: 4})
 	if len(bins) != 1 || bins[string(raw)] == nil {
 		t.Errorf("ожидались только текущие сырые байты: %v ключей", len(bins))
 	}
-	bins = collectBinaryValues(st, storeScope{minLen: 4, withHistory: true})
+	if len(b64s) != 1 || b64s[b64(raw)][0] != "keys/P12" {
+		t.Errorf("ожидался base64 текущего ключа: %+v", b64s)
+	}
+	bins, _ = collectBinaryValues(st, storeScope{minLen: 4, withHistory: true})
 	if len(bins) != 2 || bins[string(old)][0] != "keys/P12~prev" {
 		t.Errorf("история должна попадать с ~prev: %+v", refsOf(bins))
 	}
-	if bins := collectBinaryValues(st, storeScope{minLen: 100, withHistory: true}); len(bins) != 0 {
-		t.Errorf("короче minLen — отбрасывается: %v", refsOf(bins))
+	if bins, b64s := collectBinaryValues(st, storeScope{minLen: 100, withHistory: true}); len(bins) != 0 || len(b64s) != 0 {
+		t.Errorf("короче minLen — отбрасывается: %v / %v", refsOf(bins), refsOf(b64s))
 	}
 }
 
@@ -133,4 +139,58 @@ func refsOf(m map[string][]string) [][]string {
 		out = append(out, refs)
 	}
 	return out
+}
+
+func TestScanStagedBinariesBatch(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git не найден")
+	}
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-q")
+	raw := []byte{0x30, 0x82, 0x00, 0x01, 0xFF, 0xFE, 0x42, 0x99}
+	_ = os.WriteFile(filepath.Join(dir, "clean.bin"), []byte{0x00, 0x01, 0x02, 0x03}, 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "leaked.bin"), append([]byte("head"), raw...), 0o600)
+	runGit("add", "clean.bin", "leaked.bin")
+
+	t.Chdir(dir)
+	sm := newScanMatcher(nil, map[string][]string{string(raw): {"keys/P12"}}, nil)
+	leaks := sm.scanStagedBinaries()
+	if len(leaks) != 1 || leaks[0].loc != "leaked.bin" || leaks[0].refs[0] != "keys/P12" {
+		t.Fatalf("ожидалась одна бинарная утечка в leaked.bin, получено: %+v", leaks)
+	}
+}
+
+func TestScanMultilineDuplicateRefsAndBinaryBase64(t *testing.T) {
+	pemA := "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0\n-----END PRIVATE KEY-----"
+	pemB := pemA + "\n"
+	pemC := pemA + "\r\n"
+	raw := []byte{0x30, 0x82, 0x01, 0x02, 0xFF, 0xEE, 0xDD, 0xCC}
+	b64 := base64.StdEncoding.EncodeToString(raw)
+
+	sm := newScanMatcher(
+		map[string][]string{pemA: {"a/PEM"}, pemB: {"b/PEM"}, pemC: {"c/PEM"}},
+		map[string][]string{string(raw): {"keys/P12"}},
+		map[string][]string{b64: {"keys/P12"}},
+	)
+	text := "header\n" + pemA + "\nk8s: " + b64 + "\n"
+	leaks := sm.scanData("secret.yaml", []byte(text))
+
+	var allRefs []string
+	for _, l := range leaks {
+		allRefs = append(allRefs, l.refs...)
+	}
+	got := strings.Join(dedupe(allRefs), ",")
+	for _, want := range []string{"a/PEM", "b/PEM", "c/PEM", "keys/P12"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("в утечках потерян %s: got=%q (%+v)", want, got, leaks)
+		}
+	}
 }

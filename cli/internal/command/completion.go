@@ -115,13 +115,33 @@ func completionCommand(args []string) int {
 	return 0
 }
 
+// completionNeedsStore проверяет, нужны ли для текущего дополнения данные из стора.
+func completionNeedsStore(args []string) bool {
+	if len(args) <= 1 {
+		return false
+	}
+	cur := args[len(args)-1]
+	if strings.HasPrefix(cur, "-") {
+		return false
+	}
+	sub := canonicalSub(args[0])
+	if sub == "share" && len(args) == 2 {
+		return true
+	}
+	return refCommandSet[sub] || projCommandSet[sub]
+}
+
 // completeCommand — скрытый бэкенд (sec __complete <слова...>): открывает стор
-// best-effort и печатает кандидатов. Ошибки молчаливые (без стора дополняем
-// подкоманды/флаги; значения секретов не печатаются никогда).
+// лениво (только для аргументов, зависящих от стора) и печатает кандидатов.
+// Ошибки молчаливые (без стора дополняем подкоманды/флаги; значения секретов не
+// печатаются никогда).
 func completeCommand(args []string) int {
-	st, _, _, err := store.Open(false)
-	if err != nil {
-		st = nil
+	var st *store.Store
+	if completionNeedsStore(args) {
+		if opened, _, _, err := store.Open(false); err == nil {
+			st = opened
+			defer st.Close()
+		}
 	}
 	for _, c := range completeCandidates(st, args) {
 		fmt.Fprintln(stdout, c)

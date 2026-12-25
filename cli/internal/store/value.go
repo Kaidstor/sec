@@ -108,10 +108,14 @@ func (v Value) srcKey() []byte {
 	return nil
 }
 
-func infoOf(text string, key []byte) valueInfo {
+func hmacSumBytes(b, key []byte) []byte {
 	mac := hmac.New(sha256.New, key)
-	mac.Write([]byte(text))
-	return valueInfo{Len: len(text), Runes: utf8.RuneCountInString(text), Raw: decodedB64Len(text), Sum: mac.Sum(nil)}
+	mac.Write(b)
+	return mac.Sum(nil)
+}
+
+func infoOf(text string, key []byte) valueInfo {
+	return valueInfo{Len: len(text), Runes: utf8.RuneCountInString(text), Raw: decodedB64Len(text), Sum: hmacSumBytes([]byte(text), key)}
 }
 
 // decodedB64Len — размер исходных байт по base64-строке, без декодирования.

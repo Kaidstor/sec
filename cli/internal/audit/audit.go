@@ -1,12 +1,14 @@
 package audit
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kaidstor/sec/internal/store"
@@ -49,9 +51,25 @@ const archivePrefix = "audit-"
 const archiveSuffix = ".jsonl"
 const archiveTimeFormat = "20060102-150405"
 
-// audit пишет запись best-effort: проблемы с журналом не роняют операцию.
+var (
+	callerOnce   sync.Once
+	cachedCaller string
+)
+
+// Caller возвращает имя родительского процесса (кэшируется на время процесса).
+func Caller() string {
+	callerOnce.Do(func() { cachedCaller = caller() })
+	return cachedCaller
+}
+
+// Record пишет запись best-effort: проблемы с журналом не роняют операцию.
 func Record(op, target, detail string) {
-	data, err := json.Marshal(Entry{TS: store.Now(), Op: op, Target: target, Detail: detail, By: caller()})
+	RecordWithCaller(op, target, detail, Caller())
+}
+
+// RecordWithCaller пишет запись с заранее определённым именем вызывающего процесса.
+func RecordWithCaller(op, target, detail, by string) {
+	data, err := json.Marshal(Entry{TS: store.Now(), Op: op, Target: target, Detail: detail, By: by})
 	if err != nil {
 		return
 	}
@@ -136,6 +154,117 @@ func fileExists(p string) bool {
 // историю ради двадцати последних строк парсить незачем.
 func Read() []Entry {
 	return parse(auditPath())
+}
+
+// MatchesFilter проверяет, подходит ли target записи под фильтр `sec log <filter>`.
+func MatchesFilter(target, filter string) bool {
+	if filter == "" {
+		return true
+	}
+	return target == filter || strings.HasPrefix(target, filter+"/") || strings.HasPrefix(target, filter+"@")
+}
+
+// ReadTail читает текущий журнал с конца, декодируя строки до набора n
+// подходящих под filter записей (при n <= 0 возвращает все подходящие).
+func ReadTail(n int, filter string) []Entry {
+	if n <= 0 {
+		all := parse(auditPath())
+		if filter == "" {
+			return all
+		}
+		var out []Entry
+		for _, e := range all {
+			if MatchesFilter(e.Target, filter) {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+	return parseTail(auditPath(), n, filter)
+}
+
+func parseTail(path string, n int, filter string) []Entry {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.Size() == 0 {
+		return nil
+	}
+
+	const chunkSize int64 = 16 * 1024
+	pos := fi.Size()
+	var carry []byte
+	out := make([]Entry, 0, n)
+
+	processLine := func(line []byte) bool {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			return false
+		}
+		var e Entry
+		if json.Unmarshal(line, &e) == nil && MatchesFilter(e.Target, filter) {
+			out = append(out, e)
+			return len(out) >= n
+		}
+		return false
+	}
+
+	for pos > 0 && len(out) < n {
+		sz := chunkSize
+		if pos < sz {
+			sz = pos
+		}
+		pos -= sz
+		buf := make([]byte, sz+int64(len(carry)))
+		nr, rerr := f.ReadAt(buf[:sz], pos)
+		if nr == 0 && rerr != nil {
+			break
+		}
+		copy(buf[nr:], carry)
+		buf = buf[:nr+len(carry)]
+
+		// При pos > 0 первый фрагмент до '\n' может быть оборванным — переносим его в carry.
+		start := 0
+		if pos > 0 {
+			nl := bytes.IndexByte(buf, '\n')
+			if nl < 0 {
+				carry = buf
+				continue
+			}
+			carry = append([]byte(nil), buf[:nl]...)
+			start = nl + 1
+		} else {
+			carry = nil
+		}
+
+		end := len(buf)
+		for end > start {
+			nl := bytes.LastIndexByte(buf[start:end], '\n')
+			var line []byte
+			if nl < 0 {
+				line = buf[start:end]
+				end = start
+			} else {
+				line = buf[start+nl+1 : end]
+				end = start + nl
+			}
+			if processLine(line) {
+				break
+			}
+		}
+	}
+
+	if len(out) < n && len(carry) > 0 {
+		processLine(carry)
+	}
+
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out
 }
 
 // ReadAll — весь журнал, включая архивы, по возрастанию времени (`sec log --all`).

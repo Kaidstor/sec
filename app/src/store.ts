@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { applyTheme, cachedThemeId } from "./lib/themes";
-import { SecretEntry, SecretStore, listSecrets } from "./lib/sec";
+import { SecretEntry, SecretStore, parseSecJSON, runSec } from "./lib/sec";
 
 export type Toast = { message: string; kind: "info" | "success" | "error" };
 
@@ -45,6 +45,9 @@ interface AppState {
 }
 
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
+let inFlightRefresh: Promise<void> | null = null;
+let queuedRefresh = false;
+let lastRawLs: string | null = null;
 const LAST_PROJECT_KEY = "sec.lastProject";
 
 export const useApp = create<AppState>((set, get) => ({
@@ -58,14 +61,35 @@ export const useApp = create<AppState>((set, get) => ({
   confirm: null,
   themeId: cachedThemeId(),
 
-  refresh: async () => {
-    set({ loading: true });
-    try {
-      const data = await listSecrets();
-      set({ data, loading: false, loadError: null });
-    } catch (err) {
-      set({ loading: false, loadError: String(err) });
+  refresh: () => {
+    if (inFlightRefresh) {
+      queuedRefresh = true;
+      return inFlightRefresh;
     }
+    set({ loading: true });
+    inFlightRefresh = (async () => {
+      try {
+        do {
+          queuedRefresh = false;
+          try {
+            const raw = await runSec(["ls", "--json"]);
+            if (raw === lastRawLs && get().data !== null) {
+              if (!queuedRefresh) set({ loading: false, loadError: null });
+              continue;
+            }
+            const data = parseSecJSON<SecretStore>(raw, {});
+            lastRawLs = raw;
+            set({ data, loading: queuedRefresh, loadError: null });
+          } catch (err) {
+            set({ loading: queuedRefresh, loadError: String(err) });
+          }
+        } while (queuedRefresh);
+      } finally {
+        inFlightRefresh = null;
+        queuedRefresh = false;
+      }
+    })();
+    return inFlightRefresh;
   },
 
   setFilter: (v) => set({ filter: v }),

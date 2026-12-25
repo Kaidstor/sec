@@ -633,6 +633,8 @@ func dispatch(args []string) int {
 		return completionCommand(args[1:])
 	case "__complete": // скрытый бэкенд shell-дополнения (sec completion …)
 		return completeCommand(args[1:])
+	case "__worker": // скрытый персистентный NDJSON-воркер для быстрых чтений
+		return workerCommand(args[1:])
 	case "log":
 		return logCommand(args[1:])
 	case "ls", "list":

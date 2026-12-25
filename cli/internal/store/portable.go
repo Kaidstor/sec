@@ -44,6 +44,9 @@ type portableStore struct {
 // MarshalPortable — весь стор переносимым JSON. Читает все payload; любой
 // недоступный или битый — ошибка, неполного результата не бывает.
 func MarshalPortable(st *Store) ([]byte, error) {
+	if err := st.PreloadAll(); err != nil {
+		return nil, err
+	}
 	ps, err := toPortable(st)
 	if err != nil {
 		return nil, err

@@ -439,16 +439,14 @@ func removeSidecars(p string) error {
 // скрыл бы от scan пользовательские файлы вроде store.enc.export.tmp.
 var storeTempSuffix = regexp.MustCompile(`^\.(new-|v2-|rekey-key\.)?[0-9]{1,10}\.tmp$`)
 
-func IsOwnFile(p string) bool {
-	sp := filepath.Clean(Path())
-	p = filepath.Clean(p)
-	base, name := filepath.Base(sp), filepath.Base(p)
+func isOwnFileName(name, base string) bool {
 	suffix, ok := strings.CutPrefix(name, base)
 	if !ok {
 		return false
 	}
 	switch suffix {
 	case "", "-wal", "-shm", "-journal", ".lock", ".rekey-key", ".tmp":
+		return true
 	default:
 		staging := suffix
 		if strings.HasPrefix(staging, ".new-") {
@@ -459,14 +457,54 @@ func IsOwnFile(p string) bool {
 				}
 			}
 		}
-		if !storeTempSuffix.MatchString(staging) {
-			stamp := strings.TrimSuffix(strings.TrimPrefix(suffix, ".v2-"), ".bak")
-			const layout = "20060102T150405.000000000Z"
-			ts, err := time.Parse(layout, stamp)
-			if err != nil || suffix != ".v2-"+ts.Format(layout)+".bak" {
-				return false
-			}
+		if storeTempSuffix.MatchString(staging) {
+			return true
 		}
+		stamp := strings.TrimSuffix(strings.TrimPrefix(suffix, ".v2-"), ".bak")
+		const layout = "20060102T150405.000000000Z"
+		ts, err := time.Parse(layout, stamp)
+		return err == nil && suffix == ".v2-"+ts.Format(layout)+".bak"
+	}
+}
+
+// OwnFileMatcher проверяет принадлежность файла к стору при обходе дерева (scan)
+// без повторного os.Stat каталога стора на каждом файле.
+type OwnFileMatcher struct {
+	base    string
+	dirInfo os.FileInfo
+	lastDir string
+	lastOK  bool
+}
+
+func NewOwnFileMatcher() *OwnFileMatcher {
+	sp := filepath.Clean(Path())
+	di, _ := os.Stat(filepath.Dir(sp))
+	return &OwnFileMatcher{base: filepath.Base(sp), dirInfo: di}
+}
+
+func (m *OwnFileMatcher) Match(p string) bool {
+	if m.dirInfo == nil {
+		return false
+	}
+	p = filepath.Clean(p)
+	if !isOwnFileName(filepath.Base(p), m.base) {
+		return false
+	}
+	dir := filepath.Dir(p)
+	if dir == m.lastDir {
+		return m.lastOK
+	}
+	a, err := os.Stat(dir)
+	ok := err == nil && os.SameFile(a, m.dirInfo)
+	m.lastDir, m.lastOK = dir, ok
+	return ok
+}
+
+func IsOwnFile(p string) bool {
+	sp := filepath.Clean(Path())
+	p = filepath.Clean(p)
+	if !isOwnFileName(filepath.Base(p), filepath.Base(sp)) {
+		return false
 	}
 	a, err := os.Stat(filepath.Dir(p))
 	if err != nil {

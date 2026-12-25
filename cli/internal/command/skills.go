@@ -124,7 +124,7 @@ func linkSkill(dir, target string, force bool) error {
 // (version == "dev") копии не трогает — иначе dev-бинарь затирал бы
 // релизные стампы своим "dev".
 func syncSkillsStale(cmd string) {
-	if version == "dev" || cmd == "__complete" || cmd == "__clearclip" {
+	if version == "dev" || os.Getenv("SEC_NO_SKILL_SYNC") != "" || strings.HasPrefix(cmd, "__") {
 		return
 	}
 	for _, a := range agentSkillDirs() {

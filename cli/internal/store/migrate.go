@@ -98,7 +98,11 @@ func MigrateToV2() (MigrateResult, error) {
 		return res, errors.New("хранилища нет — переводить нечего")
 	}
 	p := st.sess.path
-	data, err := legacySeal(st, key)
+	pt, err := MarshalPortable(st)
+	if err != nil {
+		return res, err
+	}
+	data, err := legacyEncrypt(key, pt)
 	if err != nil {
 		return res, err
 	}
@@ -106,9 +110,11 @@ func MigrateToV2() (MigrateResult, error) {
 	if err != nil {
 		return res, fmt.Errorf("проверка SECSTOR2: %w", err)
 	}
-	if same, err := samePortable(st, back); err != nil {
+	jb, err := MarshalPortable(back)
+	if err != nil {
 		return res, fmt.Errorf("проверка SECSTOR2: %w", err)
-	} else if !same {
+	}
+	if !bytes.Equal(pt, jb) {
 		return res, errors.New("проверка SECSTOR2 не сошлась с текущим стором — ничего не изменено")
 	}
 	tmp, err := writeNew(filepath.Dir(p), filepath.Base(p)+".v2-*.tmp", data)

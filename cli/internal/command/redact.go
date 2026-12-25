@@ -64,7 +64,18 @@ func redactCommand(args []string) int {
 	if err != nil {
 		dieStore(err)
 	}
-	values, skips := collectStoreValues(st, storeScope{minLen: minLen, withHistory: withHistory, includeConfig: includeConfig})
+	if err := st.Preload(store.PreloadOptions{
+		MaxBinaryBytes: maxRedactB64Bytes,
+		IncludeHistory: withHistory,
+	}); err != nil {
+		dieStore(err)
+	}
+	values, skips := collectStoreValues(st, storeScope{
+		minLen:        minLen,
+		withHistory:   withHistory,
+		includeConfig: includeConfig,
+		maxBinaryB64:  maxRedactB64Bytes,
+	})
 	st.Close() // дальше stdin и файлы — снимок стора не держим
 	reportScanSkips(skips, minLen)
 	rd := newRedactor(buildReplacements(values, mask), !storeOnly)
@@ -131,6 +142,7 @@ func redactPath(path string, w io.Writer, rd *redactor) error {
 // что нашли правила и не внутри ли мы PEM-блока (он многострочный).
 type redactor struct {
 	repls []replacement
+	ac    *ahoCorasick
 	rules bool
 	hit   map[string]bool
 	stats ruleStats
@@ -138,7 +150,17 @@ type redactor struct {
 }
 
 func newRedactor(repls []replacement, rules bool) *redactor {
-	return &redactor{repls: repls, rules: rules, hit: map[string]bool{}, stats: ruleStats{fields: map[string]int{}}}
+	pats := make([]string, len(repls))
+	for i, rp := range repls {
+		pats[i] = rp.value
+	}
+	return &redactor{
+		repls: repls,
+		ac:    newAhoCorasick(pats),
+		rules: rules,
+		hit:   map[string]bool{},
+		stats: ruleStats{fields: map[string]int{}},
+	}
 }
 
 func (rd *redactor) line(line string) string {
@@ -148,13 +170,8 @@ func (rd *redactor) line(line string) string {
 			return ""
 		}
 	}
-	for _, rp := range rd.repls {
-		if strings.Contains(line, rp.value) {
-			line = strings.ReplaceAll(line, rp.value, rp.placeholder)
-			for _, ref := range rp.refs {
-				rd.hit[ref] = true
-			}
-		}
+	if rd.ac != nil {
+		line = rd.ac.replaceAll(line, rd.repls, rd.hit)
 	}
 	if rd.rules {
 		line, rd.inPEM = applyRules(line, &rd.stats)

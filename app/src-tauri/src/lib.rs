@@ -1,12 +1,14 @@
 use serde::Serialize;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use tauri::Manager;
 
 mod deep_link;
 #[cfg(target_os = "macos")]
 mod native_clipboard;
+mod worker;
 
 #[derive(Serialize)]
 pub struct SecOutput {
@@ -14,10 +16,29 @@ pub struct SecOutput {
     stderr: String,
 }
 
+static SEC_BIN_CACHE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn invalidate_sec_binary() {
+    SEC_BIN_CACHE.lock().unwrap_or_else(|e| e.into_inner()).take();
+}
+
 /// Путь к бинарю sec: env SEC_BIN → brew (arm/intel) → go install → PATH.
 /// GUI-приложение, запущенное из Finder, не наследует brew-PATH шелла,
-/// поэтому кандидаты — абсолютные пути, как в raycast-расширении.
+/// поэтому кандидаты — абсолютные пути.
 fn sec_binary() -> Result<PathBuf, String> {
+    if let Some(cached) = SEC_BIN_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        return Ok(cached.clone());
+    }
+    let resolved = resolve_sec_binary()?;
+    *SEC_BIN_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(resolved.clone());
+    Ok(resolved)
+}
+
+fn resolve_sec_binary() -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var("SEC_BIN") {
         let p = PathBuf::from(p);
         if p.is_file() {
@@ -75,17 +96,22 @@ pub struct CliInstall {
 }
 
 #[tauri::command]
-fn cli_install() -> Result<CliInstall, String> {
-    let sec = sec_binary()?;
-    Ok(CliInstall {
-        upgradable: brew_binary().is_some() && installed_via_cask(&sec),
-        path: sec.to_string_lossy().into_owned(),
+async fn cli_install() -> Result<CliInstall, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let sec = sec_binary()?;
+        Ok(CliInstall {
+            upgradable: brew_binary().is_some() && installed_via_cask(&sec),
+            path: sec.to_string_lossy().into_owned(),
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-async fn upgrade_cli() -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(|| {
+async fn upgrade_cli(worker: tauri::State<'_, worker::SecWorker>) -> Result<(), String> {
+    let worker = worker.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
         let sec = sec_binary()?;
         if !installed_via_cask(&sec) {
             return Err(format!(
@@ -107,6 +133,8 @@ async fn upgrade_cli() -> Result<(), String> {
             .output()
             .map_err(|e| format!("запуск brew: {e}"))?;
         if out.status.success() {
+            invalidate_sec_binary();
+            worker.reset();
             return Ok(());
         }
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -143,49 +171,100 @@ fn envelope_error(stdout: &str) -> Option<String> {
     Some(v.get("error")?.get("message")?.as_str()?.to_string())
 }
 
-#[tauri::command]
-async fn run_sec(args: Vec<String>, stdin: Option<String>) -> Result<SecOutput, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let bin = sec_binary()?;
-        #[cfg(target_os = "macos")]
-        if let Some(reference) = native_clipboard::copy_reference(&args, stdin.is_some()) {
-            return native_clipboard::copy_secret(&bin, reference);
-        }
-        let mut cmd = Command::new(bin);
-        cmd.args(&args)
-            .stdin(if stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| format!("запуск sec: {e}"))?;
-        if let Some(input) = stdin {
-            let mut pipe = child.stdin.take().ok_or("stdin недоступен")?;
-            pipe.write_all(input.as_bytes())
-                .map_err(|e| format!("stdin sec: {e}"))?;
-        }
-        let out = child
-            .wait_with_output()
-            .map_err(|e| format!("ожидание sec: {e}"))?;
-        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-        if out.status.success() {
-            Ok(SecOutput { stdout, stderr })
+pub(crate) fn format_error(exit_code: i32, stdout: &str, stderr: &str) -> String {
+    let mut msg = clean_stderr(stderr);
+    if msg.is_empty() {
+        msg = envelope_error(stdout).unwrap_or_default();
+    }
+    if msg.is_empty() {
+        format!("sec завершился с кодом {exit_code}")
+    } else {
+        msg
+    }
+}
+
+fn spawn_oneshot(
+    bin: &Path,
+    args: &[String],
+    stdin: Option<&str>,
+) -> Result<worker::RawOutput, std::io::Error> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
         } else {
-            let mut msg = clean_stderr(&stderr);
-            if msg.is_empty() {
-                msg = envelope_error(&stdout).unwrap_or_default();
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    if let Some(input) = stdin {
+        let mut pipe = child
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("stdin недоступен"))?;
+        pipe.write_all(input.as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
+    Ok(worker::RawOutput {
+        exit_code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
+}
+
+fn run_sec_raw(
+    worker: &worker::SecWorker,
+    args: &[String],
+    stdin: Option<&str>,
+) -> Result<worker::RawOutput, String> {
+    let mut bin = sec_binary()?;
+    if worker::is_worker_eligible(args, stdin.is_some()) {
+        match worker.try_run(&bin, args) {
+            worker::WorkerAttempt::Output(out) => return Ok(out),
+            worker::WorkerAttempt::BinaryNotFound => {
+                invalidate_sec_binary();
+                bin = sec_binary()?;
+                if let worker::WorkerAttempt::Output(out) = worker.try_run(&bin, args) {
+                    return Ok(out);
+                }
             }
-            if msg.is_empty() {
-                Err(format!(
-                    "sec завершился с кодом {}",
-                    out.status.code().unwrap_or(-1)
-                ))
-            } else {
-                Err(msg)
-            }
+            worker::WorkerAttempt::Fallback => {}
+        }
+    }
+    match spawn_oneshot(&bin, args, stdin) {
+        Ok(out) => Ok(out),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            invalidate_sec_binary();
+            let new_bin = sec_binary()?;
+            spawn_oneshot(&new_bin, args, stdin).map_err(|err| format!("запуск sec: {err}"))
+        }
+        Err(e) => Err(format!("запуск sec: {e}")),
+    }
+}
+
+#[tauri::command]
+async fn run_sec(
+    worker: tauri::State<'_, worker::SecWorker>,
+    args: Vec<String>,
+    stdin: Option<String>,
+) -> Result<SecOutput, String> {
+    let worker = worker.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        if let Some(action) = native_clipboard::clip_action(&args, stdin.is_some()) {
+            return native_clipboard::run_clip(action, |cmd_args| {
+                run_sec_raw(&worker, cmd_args, None)
+            });
+        }
+        let out = run_sec_raw(&worker, &args, stdin.as_deref())?;
+        if out.exit_code == 0 {
+            Ok(SecOutput {
+                stdout: out.stdout,
+                stderr: out.stderr,
+            })
+        } else {
+            Err(format_error(out.exit_code, &out.stdout, &out.stderr))
         }
     })
     .await
@@ -277,6 +356,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 pub fn run() {
     tauri::Builder::default()
         .manage(deep_link::PendingAdd::default())
+        .manage(worker::SecWorker::new())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -332,12 +412,12 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
-        .run(|_app, _event| {
+        .run(|app, event| match event {
+            tauri::RunEvent::Exit => app.state::<worker::SecWorker>().shutdown(),
             #[cfg(target_os = "macos")]
-            match _event {
-                tauri::RunEvent::Reopen { .. } => reveal_window(_app),
-                tauri::RunEvent::Opened { urls } => deep_link::open(_app, &urls),
-                _ => {}
-            }
+            tauri::RunEvent::Reopen { .. } => reveal_window(app),
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Opened { urls } => deep_link::open(app, &urls),
+            _ => {}
         });
 }

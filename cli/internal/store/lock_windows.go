@@ -31,3 +31,12 @@ func flockUnlock(f *os.File) error {
 }
 
 func syncDir(string) error { return nil }
+
+type fileIdentity struct {
+	mtime int64
+	size  int64
+}
+
+func fileIDOf(fi os.FileInfo) fileIdentity {
+	return fileIdentity{mtime: fi.ModTime().UnixNano(), size: fi.Size()}
+}

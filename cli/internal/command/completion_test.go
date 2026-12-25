@@ -132,3 +132,31 @@ func TestCompleteShare(t *testing.T) {
 		t.Errorf("флаги share не предложены: %v", got)
 	}
 }
+
+func TestCompletionNeedsStore(t *testing.T) {
+	noStore := [][]string{
+		{},
+		{"ge"},
+		{"get", "--"},
+		{"ls", "-"},
+		{"scan", "src/"},
+		{"redact", "app.log"},
+		{"help", "get"},
+	}
+	for _, args := range noStore {
+		if completionNeedsStore(args) {
+			t.Errorf("completionNeedsStore(%v) = true, want false", args)
+		}
+	}
+	needStore := [][]string{
+		{"get", "wh"},
+		{"run", ""},
+		{"share", "wh"},
+		{"list", "a"},
+	}
+	for _, args := range needStore {
+		if !completionNeedsStore(args) {
+			t.Errorf("completionNeedsStore(%v) = false, want true", args)
+		}
+	}
+}

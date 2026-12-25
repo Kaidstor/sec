@@ -64,6 +64,10 @@ func cliEnv(t *testing.T) string {
 	t.Setenv("SEC_STORE", filepath.Join(dir, "store.enc"))
 	t.Setenv("SEC_KEY", strings.Repeat("cd", 32))
 	t.Setenv("SEC_KEY_FILE", filepath.Join(dir, "key"))
+	// Изолируем сервис системного keyring от рабочего "sec", чтобы тесты без
+	// SEC_KEY никогда не читали и не перезаписывали реальный мастер-ключ в Keychain.
+	t.Setenv("SEC_KEYRING_SERVICE", "org.kaidstor.sec.test."+filepath.Base(dir))
+	t.Setenv("SEC_KEYCHAIN_SERVICE", "org.kaidstor.sec.test."+filepath.Base(dir))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
 	t.Setenv("SEC_NO_USAGE", "1")
 	t.Setenv("SEC_NO_SKILL_SYNC", "1")
@@ -146,7 +150,7 @@ func TestHOTPConcurrentCountersDistinct(t *testing.T) {
 	}
 }
 
-// ls --json сохраняет поля, которые читают GUI и Raycast, и не раскрывает
+// ls --json сохраняет поля, которые читает GUI, и не раскрывает
 // значения; get/raw stdout — голое значение.
 func TestLsJSONFieldsOnSQLite(t *testing.T) {
 	dir := cliEnv(t)

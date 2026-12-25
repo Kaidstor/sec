@@ -149,18 +149,17 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		req.TTL = int64(s.maxTTL / time.Second) // молча: честный expiresAt уходит в ответе
 	}
 	ttl := time.Duration(req.TTL) * time.Second
-	// квота на токен: утёкший/разошедшийся токен не должен заливать диск
-	if active, lerr := s.st.List(name); lerr == nil && len(active) >= maxLinksPerToken {
-		writeErr(w, http.StatusForbidden,
-			fmt.Sprintf("у токена уже %d активных ссылок — отзови ненужные (sec share revoke) или дождись истечения", len(active)))
-		return
-	}
 	now := s.now()
 	rec := SecretRecord{
 		V: 1, ID: NewID(), Blob: req.Blob, Once: req.Once,
 		TokenName: name, CreatedAt: now, ExpiresAt: now.Add(ttl),
 	}
-	if err := s.st.Save(rec); err != nil {
+	if active, err := s.st.SaveWithQuota(rec, maxLinksPerToken); err != nil {
+		if errors.Is(err, ErrQuotaExceeded) {
+			writeErr(w, http.StatusForbidden,
+				fmt.Sprintf("у токена уже %d активных ссылок — отзови ненужные (sec share revoke) или дождись истечения", active))
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, "не смог сохранить")
 		return
 	}
