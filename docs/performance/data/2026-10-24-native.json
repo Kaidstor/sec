@@ -1,0 +1,14 @@
+{
+  "cli_p50_ms": 71.54725,
+  "cli_p95_ms": 97.255291,
+  "native_p50_ms": 9.719208,
+  "native_p95_ms": 11.100083999999999,
+  "samples": 11,
+  "provenance": {
+    "date": "2026-10-24",
+    "commit": "6324325",
+    "fixture": "one synthetic key, env master key, named pasteboard",
+    "build": "cargo test debug harness; Go CLI go build",
+    "note": "Historical result is retained separately from the new release-mode 726-key measurements."
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "sqlite_version": "3.54.0",
+  "engine": "Python stdlib SQLite; schema copied from sqlite.go",
+  "plans": {
+    "SELECT value FROM sec_meta WHERE name = 'store_id'": [
+      "SEARCH sec_meta USING INDEX sqlite_autoindex_sec_meta_1 (name=?)"
+    ],
+    "SELECT blob FROM sec_catalog WHERE id = 1": [
+      "SEARCH sec_catalog USING INTEGER PRIMARY KEY (rowid=?)"
+    ],
+    "SELECT blob FROM sec_payload WHERE id = ?": [
+      "SEARCH sec_payload USING INDEX sqlite_autoindex_sec_payload_1 (id=?)"
+    ]
+  }
+}

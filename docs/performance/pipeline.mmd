@@ -1,0 +1,14 @@
+flowchart TD
+    A["Клик в GUI"] --> B["Tauri IPC / spawn_blocking: отдельно не измерено"]
+    B --> C["Процесс CLI и runtime: p50 6,10 мс, включая завершение"]
+    C --> D["security → Keychain: p50 19,68 мс"]
+    D --> E["Каталог: SQL → AEAD → JSON → Go map"]
+    E --> F["Go map: project/key → случайный payload id"]
+    F --> G["SELECT по PRIMARY KEY → AEAD → HMAC"]
+    G --> H["Аудит: ps p50 3,47 мс + запись журнала"]
+    H --> I["JSON через pipe → Rust; значение не попадает в JS"]
+    I --> J["NSPasteboard + ConcealedType: p50 0,34 мс"]
+    J --> K["Статус копирования → GUI"]
+    style D fill:#dbeafe,color:#172033,stroke:#3b82f6
+    style H fill:#fef3c7,color:#172033,stroke:#f59e0b
+    style J fill:#ccfbf1,color:#172033,stroke:#14b8a6

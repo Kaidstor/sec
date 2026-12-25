@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="650" viewBox="0 0 1000 650" role="img" aria-label="На что уходит время: 726 ключей + временный Keychain">
+<title>На что уходит время: 726 ключей + временный Keychain</title><style>text{font-family:system-ui,-apple-system,sans-serif;fill:var(--foreground,#172033)}.muted{fill:var(--muted-foreground,#667085)}.line{stroke:var(--border,#dce2ea)}.back{fill:var(--muted,#edf1f6)}</style>
+<rect width="1000" height="650" fill="var(--card,#ffffff)"/>
+<text x="26" y="40" font-size="23" font-weight="700">На что уходит время: 726 ключей + временный Keychain</text>
+<text x="26" y="71" class="muted" font-size="16">Средние длительности этапов; инструментированный путь: 34,13 мс</text>
+<rect x="26.000" y="97" width="559.453" height="48" fill="#3b82f6"/>
+<rect x="585.453" y="97" width="177.675" height="48" fill="#8b5cf6"/>
+<rect x="763.128" y="97" width="96.463" height="48" fill="#f59e0b"/>
+<rect x="859.591" y="97" width="42.734" height="48" fill="#14b8a6"/>
+<rect x="902.324" y="97" width="26.228" height="48" fill="#ec4899"/>
+<rect x="928.552" y="97" width="10.583" height="48" fill="#64748b"/>
+<rect x="939.135" y="97" width="6.687" height="48" fill="#06b6d4"/>
+<rect x="945.822" y="97" width="5.746" height="48" fill="#84cc16"/>
+<rect x="951.568" y="97" width="4.919" height="48" fill="#f97316"/>
+<rect x="956.487" y="97" width="17.513" height="48" fill="#a78bfa"/>
+<rect x="26" y="172" width="13" height="13" rx="3" fill="#3b82f6"/><text x="52" y="185" font-size="17">Keychain через security</text><text x="805" y="185" text-anchor="end" font-size="18" font-weight="650">20,14 мс</text><text x="967" y="185" text-anchor="end" class="muted" font-size="17">59,0%</text>
+<rect x="26" y="213" width="13" height="13" rx="3" fill="#8b5cf6"/><text x="52" y="226" font-size="17">Запуск/runtime/завершение CLI</text><text x="805" y="226" text-anchor="end" font-size="18" font-weight="650">6,40 мс</text><text x="967" y="226" text-anchor="end" class="muted" font-size="17">18,7%</text>
+<rect x="26" y="254" width="13" height="13" rx="3" fill="#f59e0b"/><text x="52" y="267" font-size="17">Аудит: ps для имени caller</text><text x="805" y="267" text-anchor="end" font-size="18" font-weight="650">3,47 мс</text><text x="967" y="267" text-anchor="end" class="muted" font-size="17">10,2%</text>
+<rect x="26" y="295" width="13" height="13" rx="3" fill="#14b8a6"/><text x="52" y="308" font-size="17">Каталог: JSON и Go-карты</text><text x="805" y="308" text-anchor="end" font-size="18" font-weight="650">1,54 мс</text><text x="967" y="308" text-anchor="end" class="muted" font-size="17">4,5%</text>
+<rect x="26" y="336" width="13" height="13" rx="3" fill="#ec4899"/><text x="52" y="349" font-size="17">Соединение SQLite и BEGIN</text><text x="805" y="349" text-anchor="end" font-size="18" font-weight="650">0,94 мс</text><text x="967" y="349" text-anchor="end" class="muted" font-size="17">2,8%</text>
+<rect x="26" y="377" width="13" height="13" rx="3" fill="#64748b"/><text x="52" y="390" font-size="17">Нативный NSPasteboard</text><text x="805" y="390" text-anchor="end" font-size="18" font-weight="650">0,38 мс</text><text x="967" y="390" text-anchor="end" class="muted" font-size="17">1,1%</text>
+<rect x="26" y="418" width="13" height="13" rx="3" fill="#06b6d4"/><text x="52" y="431" font-size="17">Аудит: запись и прочая работа</text><text x="805" y="431" text-anchor="end" font-size="18" font-weight="650">0,24 мс</text><text x="967" y="431" text-anchor="end" class="muted" font-size="17">0,7%</text>
+<rect x="26" y="459" width="13" height="13" rx="3" fill="#84cc16"/><text x="52" y="472" font-size="17">SQL-чтение каталога и значения</text><text x="805" y="472" text-anchor="end" font-size="18" font-weight="650">0,21 мс</text><text x="967" y="472" text-anchor="end" class="muted" font-size="17">0,6%</text>
+<rect x="26" y="500" width="13" height="13" rx="3" fill="#f97316"/><text x="52" y="513" font-size="17">Расшифровка каталога и значения</text><text x="805" y="513" text-anchor="end" font-size="18" font-weight="650">0,18 мс</text><text x="967" y="513" text-anchor="end" class="muted" font-size="17">0,5%</text>
+<rect x="26" y="541" width="13" height="13" rx="3" fill="#a78bfa"/><text x="52" y="554" font-size="17">Остальное, включая закрытие снимка</text><text x="805" y="554" text-anchor="end" font-size="18" font-weight="650">0,63 мс</text><text x="967" y="554" text-anchor="end" class="muted" font-size="17">1,8%</text>
+<text x="26" y="626" class="muted" font-size="14">Сумма средних складывается; медианы отдельных этапов складывать нельзя.</text></svg>

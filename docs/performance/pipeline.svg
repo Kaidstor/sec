@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="720" viewBox="0 0 1000 720" role="img" aria-label="Путь обычного копирования после оптимизаций">
+<title>Путь обычного копирования после оптимизаций</title><style>text{font-family:system-ui,-apple-system,sans-serif;fill:var(--foreground,#172033)}.muted{fill:var(--muted-foreground,#667085)}.line{stroke:var(--border,#dce2ea)}.back{fill:var(--muted,#edf1f6)}</style>
+<rect width="1000" height="720" fill="var(--card,#ffffff)"/>
+<text x="26" y="40" font-size="23" font-weight="700">Путь обычного копирования после оптимизаций</text>
+<rect x="120" y="75" width="760" height="59" rx="10" class="back"/><text x="143" y="99" font-size="18" font-weight="650">Клик и Tauri IPC</text><text x="143" y="121" font-size="15" class="muted">Полный UI-путь ещё не замерен</text>
+<path d="M500 135 V150 l-4 -5 m4 5 l4 -5" stroke="#94a3b8" fill="none" stroke-width="2"/>
+<rect x="120" y="153" width="760" height="59" rx="10" class="back"/><text x="143" y="177" font-size="18" font-weight="650">Процесс CLI / Go runtime</text><text x="143" y="199" font-size="15" class="muted">p50 6,10 мс, включает завершение</text>
+<path d="M500 213 V228 l-4 -5 m4 5 l4 -5" stroke="#94a3b8" fill="none" stroke-width="2"/>
+<rect x="120" y="231" width="760" height="59" rx="10" class="back"/><text x="143" y="255" font-size="18" font-weight="650">Получить мастер-ключ</text><text x="143" y="277" font-size="15" class="muted">p50 19,68 мс, security → Keychain</text>
+<path d="M500 291 V306 l-4 -5 m4 5 l4 -5" stroke="#94a3b8" fill="none" stroke-width="2"/>
+<rect x="120" y="309" width="760" height="59" rx="10" class="back"/><text x="143" y="333" font-size="18" font-weight="650">Прочитать и разобрать каталог</text><text x="143" y="355" font-size="15" class="muted">JSON p50 1,40 мс</text>
+<path d="M500 369 V384 l-4 -5 m4 5 l4 -5" stroke="#94a3b8" fill="none" stroke-width="2"/>
+<rect x="120" y="387" width="760" height="59" rx="10" class="back"/><text x="143" y="411" font-size="18" font-weight="650">Найти и прочитать значение</text><text x="143" y="433" font-size="15" class="muted">Go map → SELECT по PRIMARY KEY</text>
+<path d="M500 447 V462 l-4 -5 m4 5 l4 -5" stroke="#94a3b8" fill="none" stroke-width="2"/>
+<rect x="120" y="465" width="760" height="59" rx="10" class="back"/><text x="143" y="489" font-size="18" font-weight="650">Записать аудит</text><text x="143" y="511" font-size="15" class="muted">ps p50 3,47 мс</text>
+<path d="M500 525 V540 l-4 -5 m4 5 l4 -5" stroke="#94a3b8" fill="none" stroke-width="2"/>
+<rect x="120" y="543" width="760" height="59" rx="10" class="back"/><text x="143" y="567" font-size="18" font-weight="650">Нативный буфер</text><text x="143" y="589" font-size="15" class="muted">p50 0,34 мс, текст + ConcealedType</text>
+<path d="M500 603 V618 l-4 -5 m4 5 l4 -5" stroke="#94a3b8" fill="none" stroke-width="2"/>
+<rect x="120" y="621" width="760" height="59" rx="10" class="back"/><text x="143" y="645" font-size="18" font-weight="650">Подтверждение в интерфейсе</text><text x="143" y="667" font-size="15" class="muted">Значение секрета не передаётся в JavaScript</text>
+</svg>

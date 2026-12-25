@@ -1,0 +1,197 @@
+{
+  "after": {
+    "budget_ms": 150,
+    "max_ms": 94.5,
+    "p50_ms": 92.39999985694885,
+    "result": "GREEN",
+    "rows": 726,
+    "samples": [
+      {
+        "click_to_feedback_ms": 89.80000019073486,
+        "commits": [
+          {
+            "at": 99950.09999990463,
+            "duration": 0.4999997615814209,
+            "phase": "update"
+          }
+        ],
+        "requests": [
+          {
+            "command": "get",
+            "end": 99948,
+            "start": 99866.40000009537
+          }
+        ]
+      },
+      {
+        "click_to_feedback_ms": 91.70000004768372,
+        "commits": [
+          {
+            "at": 100053,
+            "duration": 0.5,
+            "phase": "update"
+          }
+        ],
+        "requests": [
+          {
+            "command": "get",
+            "end": 100050.90000009537,
+            "start": 99969.70000004768
+          }
+        ]
+      },
+      {
+        "click_to_feedback_ms": 94.20000004768372,
+        "commits": [
+          {
+            "at": 100165.20000004768,
+            "duration": 3.6000001430511475,
+            "phase": "update"
+          }
+        ],
+        "requests": [
+          {
+            "command": "get",
+            "end": 100159.20000004768,
+            "start": 100078
+          }
+        ]
+      },
+      {
+        "click_to_feedback_ms": 92.39999985694885,
+        "commits": [
+          {
+            "at": 100272.59999990463,
+            "duration": 2.799999952316284,
+            "phase": "update"
+          }
+        ],
+        "requests": [
+          {
+            "command": "get",
+            "end": 100267.59999990463,
+            "start": 100186.40000009537
+          }
+        ]
+      },
+      {
+        "click_to_feedback_ms": 94.5,
+        "commits": [
+          {
+            "at": 100382,
+            "duration": 3.5,
+            "phase": "update"
+          }
+        ],
+        "requests": [
+          {
+            "command": "get",
+            "end": 100376,
+            "start": 100294.70000004768
+          }
+        ]
+      }
+    ]
+  },
+  "before": {
+    "budget_ms": 150,
+    "click_to_feedback_ms": 813.5,
+    "commits": [
+      {
+        "at": 35036,
+        "duration": 412.20000076293945,
+        "phase": "update"
+      },
+      {
+        "at": 35171.90000009537,
+        "duration": 69.90000057220459,
+        "phase": "nested-update"
+      },
+      {
+        "at": 41130.90000009537,
+        "duration": 503.7999997138977,
+        "phase": "update"
+      },
+      {
+        "at": 41230.5,
+        "duration": 39.80000042915344,
+        "phase": "nested-update"
+      },
+      {
+        "at": 87350.20000004768,
+        "duration": 556.4000010490417,
+        "phase": "update"
+      },
+      {
+        "at": 87451.70000004768,
+        "duration": 37.80000019073486,
+        "phase": "nested-update"
+      },
+      {
+        "at": 99644,
+        "duration": 523.4000008106232,
+        "phase": "update"
+      },
+      {
+        "at": 99741.40000009537,
+        "duration": 37.299999713897705,
+        "phase": "nested-update"
+      }
+    ],
+    "requests": [
+      {
+        "command": "get",
+        "end": 34575.799999952316,
+        "start": 34494.200000047684
+      }
+    ],
+    "result": "RED",
+    "rows": 726
+  },
+  "cli_delay_ms": 80,
+  "synthetic": true,
+  "cli_baseline": {
+    "synthetic": true,
+    "clipboard": "separate named pasteboard",
+    "budget_ms": 150,
+    "measurements": {
+      "read": {
+        "p50_ms": 11.5,
+        "max_ms": 12.3,
+        "samples_ms": [
+          11.5,
+          11.5,
+          12.2,
+          12.0,
+          10.0,
+          10.0,
+          12.3
+        ]
+      },
+      "copy": {
+        "p50_ms": 79.0,
+        "max_ms": 111.5,
+        "samples_ms": [
+          111.5,
+          79.0,
+          78.8,
+          78.2,
+          79.6,
+          78.5,
+          79.5
+        ]
+      }
+    },
+    "result": "GREEN"
+  },
+  "provenance": {
+    "thread_id": "6443c63d-c856-4713-bbeb-e0c1447204cf",
+    "date": "2026-10-24",
+    "before": "GUI app-v1.4.0",
+    "after": "GUI app-v1.4.1 / commit 4cc8b28",
+    "fixture": "726 synthetic rows, mocked IPC 80 ms",
+    "baseline_samples": 1,
+    "after_samples": 5,
+    "note": "Before is one observed click, not a p50; after p50 comes from five clicks. Browser/React test, not installed WebView."
+  }
+}

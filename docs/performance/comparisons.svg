@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="690" viewBox="0 0 1000 690" role="img" aria-label="Три отдельных сравнения — коэффициенты не перемножаются">
+<title>Три отдельных сравнения — коэффициенты не перемножаются</title><style>text{font-family:system-ui,-apple-system,sans-serif;fill:var(--foreground,#172033)}.muted{fill:var(--muted-foreground,#667085)}.line{stroke:var(--border,#dce2ea)}.back{fill:var(--muted,#edf1f6)}</style>
+<rect width="1000" height="690" fill="var(--card,#ffffff)"/>
+<text x="26" y="40" font-size="23" font-weight="700">Три отдельных сравнения — коэффициенты не перемножаются</text>
+<text x="26" y="90" font-size="19" font-weight="650">Хранилище: одинаковая синтетическая нагрузка 16 МиБ</text>
+<text x="26" y="132" font-size="16">SECSTOR2 → native</text><rect x="265" y="110" width="565.00" height="32" rx="5" fill="#94a3b8"/><text x="840.00" y="133" font-size="17" font-weight="650">106,99 мс</text>
+<text x="26" y="179" font-size="16">SQLite → native</text><rect x="265" y="157" width="68.27" height="32" rx="5" fill="#3b82f6"/><text x="343.27" y="180" font-size="17" font-weight="650">12,93 мс</text>
+<text x="26" y="235" class="muted" font-size="15">31 запуск каждого варианта; env-ключ. Современный CLI читает оба формата, включая одинаковый нативный буфер.</text>
+<text x="26" y="285" font-size="19" font-weight="650">GUI: устранение лишних перерисовок React</text>
+<text x="26" y="327" font-size="16">До (один клик)</text><rect x="265" y="305" width="565.00" height="32" rx="5" fill="#94a3b8"/><text x="840.00" y="328" font-size="17" font-weight="650">813,50 мс</text>
+<text x="26" y="374" font-size="16">После (p50, n=5)</text><rect x="265" y="352" width="64.17" height="32" rx="5" fill="#3b82f6"/><text x="339.17" y="375" font-size="17" font-weight="650">92,40 мс</text>
+<text x="26" y="430" class="muted" font-size="15">Исторический браузерный тест: 726 строк, IPC имитирован задержкой 80 мс. Это не установленный WebView.</text>
+<text x="26" y="480" font-size="19" font-weight="650">Буфер: osascript → NSPasteboard, 726 ключей + Keychain</text>
+<text x="26" y="522" font-size="16">CLI --clip / JXA</text><rect x="265" y="500" width="565.00" height="32" rx="5" fill="#94a3b8"/><text x="840.00" y="523" font-size="17" font-weight="650">106,08 мс</text>
+<text x="26" y="569" font-size="16">Rust → NSPasteboard</text><rect x="265" y="547" width="170.55" height="32" rx="5" fill="#3b82f6"/><text x="445.55" y="570" font-size="17" font-weight="650">32,02 мс</text>
+<text x="26" y="625" class="muted" font-size="15">31 парный запуск, порядок чередуется. Оба варианта включают чтение секрета и получение ключа.</text>
+</svg>
