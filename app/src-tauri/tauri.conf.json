@@ -50,7 +50,7 @@
   "plugins": {
     "updater": {
       "active": true,
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEUyN0I2MTRCNDhGQTk2M0QKUldROWx2cElTMkY3NHVQZTN1dmtQUG8xMWtyUzNpeUhEWW50REd1aWVvOFJMV1N0cUZVZ2NrTlIK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEM0MzM1NTJFNDA4NkQ3MzYKUldRMjE0WkFMbFV6eEthdGpZTm4wU0U1U1ZKVkI4dE9ySHN4OTBNRDlIM1dQRVZGMjc0eDRTWVkK",
       "endpoints": [
         "https://github.com/Kaidstor/sec/releases/latest/download/latest.json"
       ]
