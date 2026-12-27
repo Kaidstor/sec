@@ -24,7 +24,7 @@ import { useApp } from "../../store";
 import { Button, Dialog, Field, Select, Textarea, cn } from "../ui";
 
 export function HistoryDialog({ project, entry }: { project: string; entry: SecretEntry }) {
-  const { openDialog, showToast, refresh } = useApp();
+  const { openDialog, showToast, refresh } = useApp.getState();
   const ref = `${project}/${entry.key}`;
   const [versions, setVersions] = useState<HistoryVersion[] | null>(null);
   const close = () => openDialog(null);
@@ -94,7 +94,7 @@ export function HistoryDialog({ project, entry }: { project: string; entry: Secr
 }
 
 function ShareResultView({ result, onClose }: { result: ShareResult; onClose: () => void }) {
-  const { showToast } = useApp();
+  const { showToast } = useApp.getState();
   return (
     <Dialog title="Ссылка создана" onClose={onClose} wide>
       <div className="flex flex-col gap-3">
@@ -122,7 +122,7 @@ function ShareResultView({ result, onClose }: { result: ShareResult; onClose: ()
 // Поделиться значением «в моменте»: мимо стора, в sec ничего не сохраняется —
 // значение сразу уезжает шифроблобом на share-сервер (share -).
 export function ShareValueDialog() {
-  const { openDialog, showToast } = useApp();
+  const { openDialog, showToast } = useApp.getState();
   const [value, setValue] = useState("");
   const [reveal, setReveal] = useState(false);
   const [ttl, setTtl] = useState("24h");
@@ -197,7 +197,8 @@ export function ShareValueDialog() {
 // Один диалог на оба вида ссылок: key задан — одиночный секрет, нет — пак
 // проекта (все ключи или выбранные, --all/--only).
 export function ShareDialog({ project, secretKey }: { project: string; secretKey?: string }) {
-  const { data, openDialog, showToast } = useApp();
+  const data = useApp((s) => s.data);
+  const { openDialog, showToast } = useApp.getState();
   const entries = data?.[project] ?? [];
   const [selected, setSelected] = useState<Set<string>>(() => new Set(entries.map((e) => e.key)));
   const [ttl, setTtl] = useState("24h");
@@ -289,7 +290,7 @@ export function ShareDialog({ project, secretKey }: { project: string; secretKey
 }
 
 export function LinksDialog() {
-  const { openDialog, showToast, askConfirm } = useApp();
+  const { openDialog, showToast, askConfirm } = useApp.getState();
   const [links, setLinks] = useState<ShareLink[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const close = () => openDialog(null);
@@ -373,7 +374,8 @@ function ThemeCard({ theme, active, onPick }: { theme: Theme; active: boolean; o
 }
 
 export function SettingsDialog() {
-  const { openDialog, themeId, setTheme, showToast } = useApp();
+  const themeId = useApp((s) => s.themeId);
+  const { openDialog, setTheme, showToast } = useApp.getState();
   const { checking, checkForUpdates } = useUpdater();
   const [appVersion, setAppVersion] = useState("");
   const [cli, setCli] = useState<CliStatus | null>(null);

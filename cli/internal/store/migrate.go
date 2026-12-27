@@ -161,6 +161,9 @@ func verifySQLite(p string, key []byte, want *Store) error {
 	if err != nil {
 		return fmt.Errorf("проверка новой базы: %w", err)
 	}
+	if err := d.preload(got, PreloadOptions{IncludeHistory: true, IncludeRedo: true}); err != nil {
+		return fmt.Errorf("проверка новой базы: %w", err)
+	}
 	same, err := samePortable(want, got)
 	if err != nil {
 		return fmt.Errorf("проверка новой базы: %w", err)

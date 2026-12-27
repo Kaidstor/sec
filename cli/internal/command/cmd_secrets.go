@@ -24,6 +24,8 @@ import (
 // памяти и JSON, история держит до 5 версий — большие блобы его раздуют.
 const maxFileSecret = 4 << 20
 
+var cmdStdin io.Reader = os.Stdin
+
 func captureCommand(args []string) int {
 	fs := newFlagSet("capture")
 	path := fs.String("path", "tmp/val", "куда сохранить: <proj>/<KEY> или <KEY> для проекта tmp")
@@ -133,7 +135,7 @@ func setCommand(args []string) int {
 		}
 	case fromStdin || stdinPiped():
 		src = "stdin"
-		data, rerr := io.ReadAll(os.Stdin)
+		data, rerr := io.ReadAll(cmdStdin)
 		if rerr != nil {
 			dieK(kindIO, "stdin: %v", rerr)
 		}

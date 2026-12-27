@@ -252,6 +252,13 @@ func (s Secret) Forget() Secret {
 // значения не применяется (у ссылки нет истории, локальное значение пропало
 // бы) — такие адреса возвращаются в skipped.
 func Merge(dst, src *Store) (added, updated int, skipped []string) {
+	added, updated, skipped, _ = MergeWithStatus(dst, src)
+	return added, updated, skipped
+}
+
+// MergeWithStatus — Merge плюс флаг changed: true, если в dst изменилось хоть
+// что-то (значения, метаданные или наследование Extends).
+func MergeWithStatus(dst, src *Store) (added, updated int, skipped []string, changed bool) {
 	for _, p := range SortedKeys(src.Projects) {
 		keys := src.Projects[p]
 		dp := dst.Project(p)
@@ -261,6 +268,7 @@ func Merge(dst, src *Store) (added, updated int, skipped []string) {
 			if !exists {
 				dp[k] = s
 				added++
+				changed = true
 				continue
 			}
 			if s.Ref != "" || cur.Ref != "" {
@@ -271,6 +279,7 @@ func Merge(dst, src *Store) (added, updated int, skipped []string) {
 				default: // у локальной ссылки своего значения нет — терять нечего
 					dp[k] = s
 					updated++
+					changed = true
 				}
 				continue
 			}
@@ -278,11 +287,13 @@ func Merge(dst, src *Store) (added, updated int, skipped []string) {
 				if cur.Meta == nil && s.Meta != nil {
 					cur.Meta = s.Meta
 					dp[k] = cur
+					changed = true
 				}
 				continue
 			}
 			putValue(dp, k, s.Val, s.Enc)
 			updated++
+			changed = true
 			if s.Meta != nil {
 				e := dp[k]
 				if e.Meta == nil {
@@ -295,10 +306,14 @@ func Merge(dst, src *Store) (added, updated int, skipped []string) {
 	// наследование пачек — тоже часть стора: подтягиваем связи из src (без дублей/циклов)
 	for p, parents := range src.Extends {
 		for _, parent := range parents {
+			before := len(dst.Extends[p])
 			dst.AddExtend(p, parent)
+			if len(dst.Extends[p]) != before {
+				changed = true
+			}
 		}
 	}
-	return added, updated, skipped
+	return added, updated, skipped, changed
 }
 
 // ---------------------------------------------------------------------------

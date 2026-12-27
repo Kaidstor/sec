@@ -3,12 +3,14 @@ package command
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kaidstor/sec/internal/audit"
 )
@@ -45,18 +47,21 @@ func startWorker(t *testing.T) *workerClient {
 }
 
 type workerWireResp struct {
-	ID       int    `json:"id"`
-	Exit     int    `json:"exit"`
-	Stdout   string `json:"stdout"`
-	Stderr   string `json:"stderr"`
-	Fallback bool   `json:"fallback"`
+	ID        int    `json:"id"`
+	Exit      int    `json:"exit"`
+	Stdout    string `json:"stdout"`
+	Stderr    string `json:"stderr"`
+	Fallback  bool   `json:"fallback"`
+	Gen       uint64 `json:"gen"`
+	Unchanged bool   `json:"unchanged"`
 }
 
-func (wc *workerClient) call(args ...string) workerWireResp {
+func (wc *workerClient) callReq(req map[string]any) workerWireResp {
 	wc.t.Helper()
 	wc.seq++
-	req, _ := json.Marshal(map[string]any{"id": wc.seq, "args": args})
-	if _, err := wc.in.Write(append(req, '\n')); err != nil {
+	req["id"] = wc.seq
+	raw, _ := json.Marshal(req)
+	if _, err := wc.in.Write(append(raw, '\n')); err != nil {
 		wc.t.Fatalf("write worker req: %v", err)
 	}
 	line, err := wc.out.ReadBytes('\n')
@@ -71,6 +76,11 @@ func (wc *workerClient) call(args ...string) workerWireResp {
 		wc.t.Fatalf("id mismatch: got %d want %d", resp.ID, wc.seq)
 	}
 	return resp
+}
+
+func (wc *workerClient) call(args ...string) workerWireResp {
+	wc.t.Helper()
+	return wc.callReq(map[string]any{"args": args})
 }
 
 func TestWorkerReadsAndCacheInvalidation(t *testing.T) {
@@ -185,22 +195,83 @@ func TestWorkerReadsAndCacheInvalidation(t *testing.T) {
 		t.Fatalf("после внешнего rm ключ должен исчезнуть (exit 3): %+v", afterRM)
 	}
 
-	// 8. Fallback на команды записи и неподдерживаемые флаги
+	// 8. Fallback на неподдерживаемые команды/флаги (set без stdin, rm --all, --once, --out, неизвестный флаг)
 	for _, args := range [][]string{
 		{"set", "app/X"},
-		{"rm", "app/TOTP"},
-		{"gen", "app/G"},
+		{"rm", "app", "--all"},
 		{"get", "app/TOTP", "--once", "--json"},
 		{"get", "app/TOTP", "--out", filepath.Join(dir, "x")},
-		{"get", "app/TOTP", "--prev", "1", "--json"},
-		{"get", "app/TOTP", "--clip"},
-		{"get", "app/TOTP", "--fingerprint"},
 		{"get", "app/TOTP", "--unknown-flag"},
-		{"otp", "app/TOTP", "--clip", "--json"},
+		{"meta", "app/TOTP"},
 	} {
 		if r := wc.call(args...); !r.Fallback {
 			t.Errorf("ожидался fallback для %v, получено %+v", args, r)
 		}
+	}
+
+	// 8б. Новые команды воркера: sinceGen/unchanged, version, set/meta/gen/undo/redo/rm
+	ls1 := wc.callReq(map[string]any{"args": []string{"ls", "--json"}, "compact": true})
+	if ls1.Fallback || ls1.Exit != 0 || ls1.Gen == 0 || ls1.Unchanged {
+		t.Fatalf("ls compact: %+v", ls1)
+	}
+	ls2 := wc.callReq(map[string]any{"args": []string{"ls", "--json"}, "sinceGen": ls1.Gen, "compact": true})
+	if ls2.Fallback || ls2.Exit != 0 || !ls2.Unchanged || ls2.Stdout != "" || ls2.Gen != ls1.Gen {
+		t.Fatalf("ожидался unchanged для ls --json с тем же sinceGen: %+v", ls2)
+	}
+
+	ver := wc.call("version", "--json")
+	if ver.Fallback || ver.Exit != 0 || !strings.Contains(ver.Stdout, `"version"`) {
+		t.Fatalf("version --json: %+v", ver)
+	}
+
+	setR := wc.callReq(map[string]any{"args": []string{"set", "app/WKEY", "--stdin"}, "stdin": "wval1\n", "hasStdin": true})
+	if setR.Fallback || setR.Exit != 0 {
+		t.Fatalf("worker set 1: %+v", setR)
+	}
+	setR2 := wc.callReq(map[string]any{"args": []string{"set", "app/WKEY", "--stdin"}, "stdin": "wval2", "hasStdin": true})
+	if setR2.Fallback || setR2.Exit != 0 {
+		t.Fatalf("worker set 2: %+v", setR2)
+	}
+	if r := wc.call("get", "app/WKEY"); r.Fallback || r.Exit != 0 || strings.TrimSpace(r.Stdout) != "wval2" {
+		t.Fatalf("worker get plain: %+v", r)
+	}
+	if r := wc.call("get", "app/WKEY", "--prev", "1"); r.Fallback || r.Exit != 0 || strings.TrimSpace(r.Stdout) != "wval1" {
+		t.Fatalf("worker get --prev 1: %+v", r)
+	}
+	if r := wc.call("get", "app/WKEY", "--fingerprint"); r.Fallback || r.Exit != 0 || !strings.HasPrefix(r.Stdout, "fp:") {
+		t.Fatalf("worker get --fingerprint: %+v", r)
+	}
+	if r := wc.call("undo", "app/WKEY"); r.Fallback || r.Exit != 0 {
+		t.Fatalf("worker undo: %+v", r)
+	}
+	if r := wc.call("get", "app/WKEY"); strings.TrimSpace(r.Stdout) != "wval1" {
+		t.Fatalf("after undo: %+v", r)
+	}
+	if r := wc.call("redo", "app/WKEY"); r.Fallback || r.Exit != 0 {
+		t.Fatalf("worker redo: %+v", r)
+	}
+	if r := wc.call("get", "app/WKEY"); strings.TrimSpace(r.Stdout) != "wval2" {
+		t.Fatalf("after redo: %+v", r)
+	}
+	if r := wc.call("meta", "app/WKEY", "--note", "тест", "--kind", "apikey"); r.Fallback || r.Exit != 0 {
+		t.Fatalf("worker meta: %+v", r)
+	}
+	if r := wc.call("gen", "app/WGEN", "--len", "24"); r.Fallback || r.Exit != 0 {
+		t.Fatalf("worker gen: %+v", r)
+	}
+	if r := wc.call("get", "app/WGEN"); r.Fallback || r.Exit != 0 || len(strings.TrimSpace(r.Stdout)) != 24 {
+		t.Fatalf("worker get generated: %+v", r)
+	}
+	// После мутации sinceGen должен отдать обновлённый каталог (unchanged=false)
+	ls3 := wc.callReq(map[string]any{"args": []string{"ls", "--json"}, "sinceGen": ls1.Gen, "compact": true})
+	if ls3.Unchanged || ls3.Gen == ls1.Gen || !strings.Contains(ls3.Stdout, "WGEN") {
+		t.Fatalf("после мутаций ls должен вернуть новый gen и WGEN: %+v", ls3)
+	}
+	if r := wc.call("rm", "app/WKEY"); r.Fallback || r.Exit != 0 {
+		t.Fatalf("worker rm: %+v", r)
+	}
+	if r := wc.call("get", "app/WKEY", "--json"); r.Exit != 3 {
+		t.Fatalf("after worker rm expected exit 3: %+v", r)
 	}
 
 	// 9. Записи аудита от воркера реально попали в audit.jsonl
@@ -304,4 +375,53 @@ func TestWorkerGetAndOTPRetryResetsFoundAfterDelete(t *testing.T) {
 	}
 	checkNotFound("get", wc.call("get", "app/K", "--json"))
 	checkNotFound("otp", wc.call("otp", "app/OTP", "--json"))
+}
+
+func TestWorkerUnixSocketAgentRoundTrip(t *testing.T) {
+	if os.PathSeparator == '\\' {
+		t.Skip("unix socket agent only on unix")
+	}
+	_ = cliEnv(t)
+	if r := secProc(t, "agent-secret-1", "set", "app/K"); r.code != 0 {
+		t.Fatalf("seed set: %+v", r)
+	}
+	// Короткий путь под /tmp: на macOS sun_path Unix-сокета ограничен 104 байтами.
+	sock := fmt.Sprintf("/tmp/sec-agtest-%d-%d.sock", os.Getpid(), time.Now().UnixNano()%1_000_000)
+	t.Cleanup(func() { _ = os.Remove(sock) })
+	cmd := secCmd("", "__worker", "--socket", sock, "--idle", "10s")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	ready := false
+	for i := 0; i < 200; i++ {
+		if _, err := os.Stat(sock); err == nil {
+			ready = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("сокет агента не появился: %s", sock)
+	}
+
+	t.Setenv("SEC_AGENT_SOCKET", sock)
+	if r := secProc(t, "", "get", "app/K"); r.code != 0 || strings.TrimSpace(r.stdout) != "agent-secret-1" {
+		t.Fatalf("agent get: %+v", r)
+	}
+	if r := secProc(t, "agent-secret-2", "set", "app/K", "--stdin"); r.code != 0 {
+		t.Fatalf("agent set: %+v", r)
+	}
+	if r := secProc(t, "", "get", "app/K"); r.code != 0 || strings.TrimSpace(r.stdout) != "agent-secret-2" {
+		t.Fatalf("agent get after set: %+v", r)
+	}
+	if r := secProc(t, "", "rm", "app/K"); r.code != 0 {
+		t.Fatalf("agent rm: %+v", r)
+	}
+	if r := secProc(t, "", "get", "app/K"); r.code != 3 {
+		t.Fatalf("agent get after rm expected 3: %+v", r)
+	}
 }

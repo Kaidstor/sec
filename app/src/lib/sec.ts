@@ -3,12 +3,22 @@ import { invoke } from "@tauri-apps/api/core";
 export interface SecOutput {
   stdout: string;
   stderr: string;
+  gen?: number;
+  unchanged?: boolean;
 }
 
 // В JS приходит только статус копирования: значение остаётся в нативном
 // бэкенде или CLI. Исключение — add/edit-формы с пользовательским вводом.
-export async function runSecFull(args: string[], stdin?: string): Promise<SecOutput> {
-  return invoke<SecOutput>("run_sec", { args, stdin: stdin ?? null });
+export async function runSecFull(
+  args: string[],
+  stdin?: string,
+  sinceGen?: number,
+): Promise<SecOutput> {
+  return invoke<SecOutput>("run_sec", {
+    args,
+    stdin: stdin ?? null,
+    sinceGen: sinceGen ?? null,
+  });
 }
 
 export async function runSec(args: string[], stdin?: string): Promise<string> {

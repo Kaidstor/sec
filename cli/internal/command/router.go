@@ -535,6 +535,11 @@ func usedFlags(cmd string, args []string) []string {
 // команду и возвращает код выхода. main() из пакета main делегирует сюда.
 func Run(args []string) int {
 	defer stopSIGPIPE()
+	cmdStdin = os.Stdin
+	defer func() { cmdStdin = os.Stdin }()
+	if code, ok := tryAgent(args); ok {
+		return code
+	}
 	// скрытые __-команды зовёт шелл и сам sec: их argv — слова пользователя
 	// (`sec ls --json<TAB>`), общие флаги оттуда вынимать нельзя
 	asJSON := false

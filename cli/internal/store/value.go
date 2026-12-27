@@ -1,10 +1,12 @@
 package store
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"hash"
 	"unicode/utf8"
 )
 
@@ -68,6 +70,9 @@ func (v Value) Fingerprint(key []byte) string {
 	if !v.loaded && v.info.Sum != nil {
 		return "fp:" + hex.EncodeToString(v.info.Sum[:8])
 	}
+	if v.id != "" && v.info.Sum != nil && (v.src == nil || bytes.Equal(v.src.key, key)) {
+		return "fp:" + hex.EncodeToString(v.info.Sum[:8])
+	}
 	return Fingerprint(key, v.text)
 }
 
@@ -112,6 +117,30 @@ func hmacSumBytes(b, key []byte) []byte {
 	mac := hmac.New(sha256.New, key)
 	mac.Write(b)
 	return mac.Sum(nil)
+}
+
+func newHMAC(key []byte) hash.Hash {
+	return hmac.New(sha256.New, key)
+}
+
+func hmacSumWith(mac hash.Hash, b []byte, dst []byte) []byte {
+	mac.Reset()
+	mac.Write(b)
+	return mac.Sum(dst[:0])
+}
+
+func infoOfBytes(b []byte, mac hash.Hash) valueInfo {
+	sum := make([]byte, sha256.Size)
+	sum = hmacSumWith(mac, b, sum)
+	return valueInfo{Len: len(b), Runes: utf8.RuneCount(b), Raw: decodedB64LenBytes(b), Sum: sum}
+}
+
+func decodedB64LenBytes(b []byte) int {
+	pad := 0
+	for i := len(b) - 1; i >= 0 && b[i] == '='; i-- {
+		pad++
+	}
+	return len(b)/4*3 - pad
 }
 
 func infoOf(text string, key []byte) valueInfo {

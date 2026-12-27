@@ -324,6 +324,8 @@ func (d *sqlStore) preload(st *Store, opts PreloadOptions) error {
 		return err
 	}
 	decoded := make(map[string]string, len(infos))
+	mac := newHMAC(d.key)
+	var sumBuf [32]byte
 	scanRows := func(rows *sql.Rows) error {
 		defer rows.Close()
 		for rows.Next() {
@@ -340,7 +342,7 @@ func (d *sqlStore) preload(st *Store, opts PreloadOptions) error {
 			if err != nil {
 				return fmt.Errorf("payload %s не расшифровался — повреждён или подменён", id)
 			}
-			if len(pt) != info.Len || !hmac.Equal(hmacSumBytes(pt, d.key), info.Sum) {
+			if len(pt) != info.Len || !hmac.Equal(hmacSumWith(mac, pt, sumBuf[:0]), info.Sum) {
 				return fmt.Errorf("payload %s не совпал с каталогом — стор повреждён", id)
 			}
 			decoded[id] = string(pt)
@@ -402,7 +404,11 @@ func (d *sqlStore) preload(st *Store, opts PreloadOptions) error {
 			return v
 		}
 		if text, ok := decoded[v.id]; ok {
-			return Text(text)
+			// Сохраняем id/info/src: после preload неизменённые значения в commit()
+			// по-прежнему переиспользуют свой payload, а не перешифровываются заново.
+			v.text = text
+			v.loaded = true
+			return v
 		}
 		return v
 	}
@@ -473,14 +479,26 @@ func (d *sqlStore) commit(st *Store, key []byte, rewrite bool) error {
 	if !d.inTx {
 		return errors.New("транзакция записи не открыта (внутренняя ошибка sec)")
 	}
+	if rewrite && len(d.knownIDs) > 0 {
+		if err := d.preload(st, PreloadOptions{IncludeHistory: true, IncludeRedo: true}); err != nil {
+			return err
+		}
+	}
 	aead, err := d.aeadFor(key)
 	if err != nil {
 		return err
 	}
+	mac := newHMAC(key)
+	var insertStmt *sql.Stmt
+	defer func() {
+		if insertStmt != nil {
+			_ = insertStmt.Close()
+		}
+	}()
 	keep := map[string]bool{}
 	persist := func(v Value, enc, at string) (catVersion, error) {
 		cv := catVersion{Enc: enc, UpdatedAt: at}
-		if !rewrite && !v.loaded && v.src == d && v.id != "" {
+		if !rewrite && v.src == d && v.id != "" {
 			cv.ID, cv.Info = v.id, v.info
 			keep[v.id] = true
 			return cv, nil
@@ -496,12 +514,19 @@ func (d *sqlStore) commit(st *Store, key []byte, rewrite bool) error {
 		if _, err := rand.Read(id); err != nil {
 			return cv, err
 		}
-		cv.ID, cv.Info = hex.EncodeToString(id), infoOf(text, key)
-		box, err := sealWithAEAD(aead, d.aad("payload", cv.ID), []byte(text))
+		raw := []byte(text)
+		cv.ID, cv.Info = hex.EncodeToString(id), infoOfBytes(raw, mac)
+		box, err := sealWithAEAD(aead, d.aad("payload", cv.ID), raw)
 		if err != nil {
 			return cv, err
 		}
-		if _, err := d.conn.ExecContext(bg, "INSERT INTO sec_payload(id, blob) VALUES (?, ?)", cv.ID, box); err != nil {
+		if insertStmt == nil {
+			insertStmt, err = d.conn.PrepareContext(bg, "INSERT INTO sec_payload(id, blob) VALUES (?, ?)")
+			if err != nil {
+				return cv, sqlErr("запись значения", err)
+			}
+		}
+		if _, err := insertStmt.ExecContext(bg, cv.ID, box); err != nil {
 			return cv, sqlErr("запись значения", err)
 		}
 		keep[cv.ID] = true
@@ -612,8 +637,23 @@ func (d *sqlStore) gc(keep map[string]bool) error {
 	if len(drop) == 0 {
 		return nil
 	}
-	for _, id := range drop {
-		if _, err := d.conn.ExecContext(bg, "DELETE FROM sec_payload WHERE id = ?", id); err != nil {
+	const batch = 500
+	for i := 0; i < len(drop); i += batch {
+		end := i + batch
+		if end > len(drop) {
+			end = len(drop)
+		}
+		chunk := drop[i:end]
+		args := make([]any, len(chunk))
+		var ph strings.Builder
+		for j, id := range chunk {
+			if j > 0 {
+				ph.WriteByte(',')
+			}
+			ph.WriteByte('?')
+			args[j] = id
+		}
+		if _, err := d.conn.ExecContext(bg, "DELETE FROM sec_payload WHERE id IN ("+ph.String()+")", args...); err != nil {
 			return sqlErr("удаление значения", err)
 		}
 	}

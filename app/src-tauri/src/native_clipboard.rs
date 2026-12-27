@@ -129,6 +129,8 @@ fn copy_get_output(
     Ok(SecOutput {
         stdout,
         stderr: raw.stderr,
+        gen: None,
+        unchanged: false,
     })
 }
 
@@ -163,6 +165,8 @@ fn copy_otp_output(
     Ok(SecOutput {
         stdout,
         stderr: raw.stderr,
+        gen: None,
+        unchanged: false,
     })
 }
 
@@ -325,6 +329,8 @@ mod tests {
             exit_code,
             stdout: stdout.to_string(),
             stderr: stderr.to_string(),
+            gen: 0,
+            unchanged: false,
         }
     }
 
@@ -674,6 +680,8 @@ mod tests {
                 exit_code: output.status.code().unwrap_or(-1),
                 stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                gen: 0,
+                unchanged: false,
             };
             let result = copy_get_output(
                 raw_out,

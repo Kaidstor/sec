@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { applyTheme, cachedThemeId } from "./lib/themes";
-import { SecretEntry, SecretStore, parseSecJSON, runSec } from "./lib/sec";
+import { SecretEntry, SecretStore, parseSecJSON, runSecFull } from "./lib/sec";
 
 export type Toast = { message: string; kind: "info" | "success" | "error" };
 
@@ -34,7 +34,7 @@ interface AppState {
   confirm: ConfirmState | null;
   themeId: string;
 
-  refresh: () => Promise<void>;
+  refresh: (opts?: { silent?: boolean }) => Promise<void>;
   setFilter: (v: string) => void;
   rememberProject: (p: string) => void;
   showToast: (message: string, kind?: Toast["kind"]) => void;
@@ -48,6 +48,8 @@ let toastTimer: ReturnType<typeof setTimeout> | undefined;
 let inFlightRefresh: Promise<void> | null = null;
 let queuedRefresh = false;
 let lastRawLs: string | null = null;
+let lastLsGen: number | null = null;
+let lastRefreshAt = 0;
 const LAST_PROJECT_KEY = "sec.lastProject";
 
 export const useApp = create<AppState>((set, get) => ({
@@ -61,20 +63,35 @@ export const useApp = create<AppState>((set, get) => ({
   confirm: null,
   themeId: cachedThemeId(),
 
-  refresh: () => {
+  refresh: (opts) => {
+    const silent = !!opts?.silent && get().data !== null;
+    // Стартовый reveal_main_window вызывает focus следом за mount refresh —
+    // не ставим повторный ls --json в очередь в первые 400 мс.
+    if (opts?.silent && Date.now() - lastRefreshAt < 400) {
+      return inFlightRefresh ?? Promise.resolve();
+    }
     if (inFlightRefresh) {
       queuedRefresh = true;
       return inFlightRefresh;
     }
-    set({ loading: true });
+    lastRefreshAt = Date.now();
+    if (!silent) set({ loading: true });
     inFlightRefresh = (async () => {
       try {
         do {
           queuedRefresh = false;
           try {
-            const raw = await runSec(["ls", "--json"]);
+            const since = get().data !== null ? (lastLsGen ?? undefined) : undefined;
+            const res = await runSecFull(["ls", "--json"], undefined, since);
+            lastRefreshAt = Date.now();
+            if (res.unchanged && get().data !== null) {
+              if (!queuedRefresh && get().loading) set({ loading: false, loadError: null });
+              continue;
+            }
+            if (res.gen) lastLsGen = res.gen;
+            const raw = res.stdout;
             if (raw === lastRawLs && get().data !== null) {
-              if (!queuedRefresh) set({ loading: false, loadError: null });
+              if (!queuedRefresh && get().loading) set({ loading: false, loadError: null });
               continue;
             }
             const data = parseSecJSON<SecretStore>(raw, {});

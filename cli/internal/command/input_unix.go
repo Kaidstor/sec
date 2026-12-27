@@ -102,24 +102,3 @@ func clipboardWrite(s string) error {
 	cmd.Stdin = strings.NewReader(s)
 	return cmd.Run()
 }
-
-// pasteboardWriteConcealed пишет строку в NSPasteboard двумя типами сразу —
-// обычным текстовым и org.nspasteboard.ConcealedType. Значение передаётся
-// через stdin, в argv osascript попадает только сам скрипт. Пустая строка —
-// просто очистка буфера (clearContents).
-func pasteboardWriteConcealed(s string) error {
-	const js = `ObjC.import("AppKit");
-var d = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
-var v = $.NSString.alloc.initWithDataEncoding(d, $.NSUTF8StringEncoding);
-var pb = $.NSPasteboard.generalPasteboard;
-pb.clearContents;
-if (v && v.length > 0) {
-  if (!pb.setStringForType(v, $.NSPasteboardTypeString)) throw new Error("write failed");
-  pb.setStringForType(v, "org.nspasteboard.ConcealedType");
-}`
-	cmd := exec.Command("/usr/bin/osascript", "-l", "JavaScript", "-e", js)
-	cmd.Stdin = strings.NewReader(s)
-	cmd.Stdout = nil
-	cmd.Stderr = nil
-	return cmd.Run()
-}

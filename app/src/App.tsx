@@ -27,7 +27,7 @@ export default function App() {
   }, []);
 
   // Стор могли поменять из CLI, пока окно было в фоне.
-  useEffect(() => onWindowFocus(() => void useApp.getState().refresh()), []);
+  useEffect(() => onWindowFocus(() => void useApp.getState().refresh({ silent: true })), []);
 
   useEffect(() => initUpdater(), []);
 

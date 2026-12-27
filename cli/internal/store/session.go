@@ -222,31 +222,53 @@ func (s *session) adoptPending(k []byte) {
 // ожиданием. Ошибка — отказ записи: без блокировки два процесса потеряли бы
 // изменения друг друга (до SQLite lock-файл берут и старые бинари).
 func (s *session) acquire() error {
-	p := s.path + ".lock"
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+	f, err := acquireLockFile(s.path + ".lock")
+	if err != nil {
 		return err
+	}
+	s.lock = f
+	return nil
+}
+
+func acquireLockFile(p string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return nil, err
 	}
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return fmt.Errorf("блокировка %s: %w", p, err)
+		return nil, fmt.Errorf("блокировка %s: %w", p, err)
 	}
 	deadline := time.Now().Add(lockWait)
+	backoff := time.Millisecond
 	for {
 		busy, err := flockTry(f)
 		if err != nil {
 			f.Close()
-			return fmt.Errorf("блокировка %s: %w", p, err)
+			return nil, fmt.Errorf("блокировка %s: %w", p, err)
 		}
 		if !busy {
-			s.lock = f
-			return nil
+			return f, nil
 		}
 		if time.Now().After(deadline) {
 			f.Close()
-			return fmt.Errorf("хранилище занято другой командой sec дольше %s (блокировка %s)", lockWait, p)
+			return nil, fmt.Errorf("хранилище занято другой командой sec дольше %s (блокировка %s)", lockWait, p)
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(backoff)
+		if backoff < 50*time.Millisecond {
+			backoff *= 2
+			if backoff > 50*time.Millisecond {
+				backoff = 50 * time.Millisecond
+			}
+		}
 	}
+}
+
+func releaseLockFile(f *os.File) {
+	if f == nil {
+		return
+	}
+	_ = flockUnlock(f)
+	_ = f.Close()
 }
 
 func (s *session) close() error {

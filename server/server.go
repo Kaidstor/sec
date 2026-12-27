@@ -2,15 +2,25 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
+
+var claimBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
 
 // Формат блоба (создаёт CLI, сервер проверяет только магию):
 // "secshare" + байт версии + nonce(12) + AES-256-GCM ciphertext.
@@ -179,12 +189,26 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, claimGone)
 		return
 	}
-	rec, ok := s.st.Claim(id)
+	rec, rc, ok := s.st.ClaimStream(id)
 	if !ok {
 		writeErr(w, http.StatusNotFound, claimGone)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"blob": rec.Blob, "once": rec.Once})
+	defer rc.Close()
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, `{"blob":"`)
+	b64 := base64.NewEncoder(base64.StdEncoding, w)
+	bufp := claimBufPool.Get().(*[]byte)
+	_, _ = io.CopyBuffer(b64, rc, *bufp)
+	claimBufPool.Put(bufp)
+	_ = b64.Close()
+	if rec.Once {
+		_, _ = io.WriteString(w, `","once":true}`+"\n")
+	} else {
+		_, _ = io.WriteString(w, `","once":false}`+"\n")
+	}
 }
 
 func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
@@ -255,8 +279,10 @@ func (s *Server) handleReveal(w http.ResponseWriter, _ *http.Request) {
 // RemoteAddr.
 func clientIP(r *http.Request) string {
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
-		return strings.TrimSpace(parts[len(parts)-1])
+		if i := strings.LastIndexByte(xff, ','); i >= 0 {
+			xff = xff[i+1:]
+		}
+		return strings.TrimSpace(xff)
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {

@@ -17,15 +17,20 @@ import (
 	"time"
 )
 
+type decodedToken struct {
+	name string
+	sum  [sha256.Size]byte
+}
+
 type TokenFile struct {
 	path string
 
-	mu     sync.RWMutex
-	cached bool
-	fi     os.FileInfo
-	mtime  time.Time
-	size   int64
-	doc    tokensDoc
+	mu      sync.RWMutex
+	cached  bool
+	fi      os.FileInfo
+	mtime   time.Time
+	size    int64
+	decoded []decodedToken
 }
 
 type tokenEntry struct {
@@ -58,10 +63,25 @@ func (t *TokenFile) load() (tokensDoc, error) {
 	return doc, nil
 }
 
+func decodeTokenEntries(entries []tokenEntry) []decodedToken {
+	out := make([]decodedToken, 0, len(entries))
+	for _, e := range entries {
+		b, err := hex.DecodeString(e.SHA256)
+		if err != nil || len(b) != sha256.Size {
+			continue
+		}
+		var dt decodedToken
+		dt.name = e.Name
+		copy(dt.sum[:], b)
+		out = append(out, dt)
+	}
+	return out
+}
+
 // loadCached caches parsed tokens.json keyed by (inode, mtime, size) so
 // out-of-process `token add/rm` via os.Rename is picked up immediately even
 // on coarse-mtime filesystems. Callers must not mutate the returned slice.
-func (t *TokenFile) loadCached() (tokensDoc, error) {
+func (t *TokenFile) loadCached() ([]decodedToken, error) {
 	fi, err := os.Stat(t.path)
 	if errors.Is(err, os.ErrNotExist) {
 		t.mu.RLock()
@@ -71,57 +91,57 @@ func (t *TokenFile) loadCached() (tokensDoc, error) {
 			t.mu.Lock()
 			t.cached = false
 			t.fi = nil
-			t.doc = tokensDoc{}
+			t.decoded = nil
 			t.mu.Unlock()
 		}
-		return tokensDoc{V: 1}, nil
+		return nil, nil
 	}
 	if err != nil {
-		return tokensDoc{}, err
+		return nil, err
 	}
 
 	t.mu.RLock()
 	if t.cached && t.fi != nil && os.SameFile(t.fi, fi) && fi.ModTime().Equal(t.mtime) && fi.Size() == t.size {
-		doc := t.doc
+		decoded := t.decoded
 		t.mu.RUnlock()
-		return doc, nil
+		return decoded, nil
 	}
 	t.mu.RUnlock()
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.cached && t.fi != nil && os.SameFile(t.fi, fi) && fi.ModTime().Equal(t.mtime) && fi.Size() == t.size {
-		return t.doc, nil
+		return t.decoded, nil
 	}
 	f, err := os.Open(t.path)
 	if errors.Is(err, os.ErrNotExist) {
 		t.cached = false
 		t.fi = nil
-		t.doc = tokensDoc{}
-		return tokensDoc{V: 1}, nil
+		t.decoded = nil
+		return nil, nil
 	}
 	if err != nil {
-		return tokensDoc{}, err
+		return nil, err
 	}
 	defer f.Close()
 	ffi, err := f.Stat()
 	if err != nil {
-		return tokensDoc{}, err
+		return nil, err
 	}
 	data, err := io.ReadAll(f)
 	if err != nil {
-		return tokensDoc{}, err
+		return nil, err
 	}
 	var doc tokensDoc
 	if err := json.Unmarshal(data, &doc); err != nil {
-		return tokensDoc{}, fmt.Errorf("%s: %w", t.path, err)
+		return nil, fmt.Errorf("%s: %w", t.path, err)
 	}
 	t.cached = true
 	t.fi = ffi
 	t.mtime = ffi.ModTime()
 	t.size = ffi.Size()
-	t.doc = doc
-	return doc, nil
+	t.decoded = decodeTokenEntries(doc.Tokens)
+	return t.decoded, nil
 }
 
 func (t *TokenFile) save(doc tokensDoc) error {
@@ -135,7 +155,7 @@ func (t *TokenFile) save(doc tokensDoc) error {
 	t.mu.Lock()
 	t.cached = false
 	t.fi = nil
-	t.doc = tokensDoc{}
+	t.decoded = nil
 	t.mu.Unlock()
 	return nil
 }
@@ -177,16 +197,15 @@ func (t *TokenFile) Verify(token string) (string, bool) {
 	if token == "" {
 		return "", false
 	}
-	doc, err := t.loadCached()
+	tokens, err := t.loadCached()
 	if err != nil {
 		return "", false
 	}
 	sum := sha256.Sum256([]byte(token))
-	got := []byte(hex.EncodeToString(sum[:]))
 	name, found := "", false
-	for _, e := range doc.Tokens {
-		if subtle.ConstantTimeCompare(got, []byte(e.SHA256)) == 1 {
-			name, found = e.Name, true
+	for i := range tokens {
+		if subtle.ConstantTimeCompare(sum[:], tokens[i].sum[:]) == 1 {
+			name, found = tokens[i].name, true
 		}
 	}
 	return name, found

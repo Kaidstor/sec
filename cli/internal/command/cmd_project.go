@@ -717,19 +717,7 @@ func logCommand(args []string) int {
 	if !all {
 		entries = audit.ReadTail(n, filter)
 	} else {
-		entries = audit.ReadAll()
-		if filter != "" {
-			var out []audit.Entry
-			for _, e := range entries {
-				if audit.MatchesFilter(e.Target, filter) {
-					out = append(out, e)
-				}
-			}
-			entries = out
-		}
-		if n > 0 && len(entries) > n {
-			entries = entries[len(entries)-n:]
-		}
+		entries = audit.ReadAllTail(n, filter)
 	}
 	if asJSON {
 		if entries == nil {

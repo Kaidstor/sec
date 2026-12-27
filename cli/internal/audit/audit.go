@@ -183,6 +183,19 @@ func ReadTail(n int, filter string) []Entry {
 	return parseTail(auditPath(), n, filter)
 }
 
+func canPrefilter(filter string) bool {
+	if filter == "" {
+		return false
+	}
+	for i := 0; i < len(filter); i++ {
+		c := filter[i]
+		if c < 0x20 || c > 0x7e || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+			return false
+		}
+	}
+	return true
+}
+
 func parseTail(path string, n int, filter string) []Entry {
 	f, err := os.Open(path)
 	if err != nil {
@@ -198,10 +211,17 @@ func parseTail(path string, n int, filter string) []Entry {
 	pos := fi.Size()
 	var carry []byte
 	out := make([]Entry, 0, n)
+	var filterBytes []byte
+	if canPrefilter(filter) {
+		filterBytes = []byte(filter)
+	}
 
 	processLine := func(line []byte) bool {
 		line = bytes.TrimSpace(line)
 		if len(line) == 0 {
+			return false
+		}
+		if len(filterBytes) > 0 && !bytes.Contains(line, filterBytes) {
 			return false
 		}
 		var e Entry
@@ -267,27 +287,82 @@ func parseTail(path string, n int, filter string) []Entry {
 	return out
 }
 
+// ReadAllTail читает текущий журнал и архивы с конца (свежие первыми),
+// останавливаясь после набора n подходящих записей (при n <= 0 — все).
+func ReadAllTail(n int, filter string) []Entry {
+	archives := Archives()
+	if n <= 0 {
+		var out []Entry
+		for _, a := range archives {
+			out = append(out, parseFiltered(a, filter)...)
+		}
+		return append(out, parseFiltered(auditPath(), filter)...)
+	}
+	files := make([]string, 0, len(archives)+1)
+	files = append(files, auditPath())
+	for i := len(archives) - 1; i >= 0; i-- {
+		files = append(files, archives[i])
+	}
+	var chunks [][]Entry
+	total := 0
+	for _, p := range files {
+		need := n - total
+		if need <= 0 {
+			break
+		}
+		part := parseTail(p, need, filter)
+		if len(part) > 0 {
+			chunks = append(chunks, part)
+			total += len(part)
+		}
+	}
+	if total == 0 {
+		return nil
+	}
+	out := make([]Entry, 0, total)
+	for i := len(chunks) - 1; i >= 0; i-- {
+		out = append(out, chunks[i]...)
+	}
+	return out
+}
+
 // ReadAll — весь журнал, включая архивы, по возрастанию времени (`sec log --all`).
 func ReadAll() []Entry {
-	var out []Entry
-	for _, a := range Archives() {
-		out = append(out, parse(a)...)
-	}
-	return append(out, Read()...)
+	return ReadAllTail(0, "")
 }
 
 func parse(path string) []Entry {
+	return parseFiltered(path, "")
+}
+
+func parseFiltered(path, filter string) []Entry {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil
 	}
+	var filterBytes []byte
+	if canPrefilter(filter) {
+		filterBytes = []byte(filter)
+	}
 	var out []Entry
-	for _, line := range strings.Split(string(data), "\n") {
-		if strings.TrimSpace(line) == "" {
+	for len(data) > 0 {
+		var line []byte
+		if nl := bytes.IndexByte(data, '\n'); nl >= 0 {
+			line = data[:nl]
+			data = data[nl+1:]
+		} else {
+			line = data
+			data = nil
+		}
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		if len(filterBytes) > 0 && !bytes.Contains(line, filterBytes) {
 			continue
 		}
 		var e Entry
-		if json.Unmarshal([]byte(line), &e) == nil {
+		if json.Unmarshal(line, &e) == nil && MatchesFilter(e.Target, filter) {
 			out = append(out, e)
 		}
 	}

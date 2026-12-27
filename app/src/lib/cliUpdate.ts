@@ -34,22 +34,37 @@ async function installed(): Promise<Installed> {
   }
 }
 
+const LATEST_TTL_MS = 30 * 60 * 1000;
+let cachedLatest: { value: string | null; at: number } | null = null;
+let inFlightLatest: Promise<string | null> | null = null;
+
 /** Последний релиз CLI. В монорепо две линейки тегов: v* — CLI, app-v* — приложение. */
 async function latestVersion(): Promise<string | null> {
-  try {
-    const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=30`, {
-      headers: { Accept: "application/vnd.github+json" },
-    });
-    if (!res.ok) return null;
-    const releases: { tag_name: string; draft?: boolean; prerelease?: boolean }[] = await res.json();
-    const versions = releases
-      .filter((r) => !r.draft && !r.prerelease && /^v\d/.test(r.tag_name))
-      .map((r) => r.tag_name.slice(1))
-      .sort((a, b) => cmpVersion(b, a));
-    return versions[0] ?? null;
-  } catch {
-    return null;
+  if (cachedLatest && Date.now() - cachedLatest.at < LATEST_TTL_MS) {
+    return cachedLatest.value;
   }
+  if (inFlightLatest) return inFlightLatest;
+  inFlightLatest = (async () => {
+    try {
+      const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=30`, {
+        headers: { Accept: "application/vnd.github+json" },
+      });
+      if (!res.ok) return null;
+      const releases: { tag_name: string; draft?: boolean; prerelease?: boolean }[] = await res.json();
+      const versions = releases
+        .filter((r) => !r.draft && !r.prerelease && /^v\d/.test(r.tag_name))
+        .map((r) => r.tag_name.slice(1))
+        .sort((a, b) => cmpVersion(b, a));
+      const latest = versions[0] ?? null;
+      cachedLatest = { value: latest, at: Date.now() };
+      return latest;
+    } catch {
+      return null;
+    } finally {
+      inFlightLatest = null;
+    }
+  })();
+  return inFlightLatest;
 }
 
 export async function cliStatus(withLatest: boolean): Promise<CliStatus> {

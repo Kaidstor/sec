@@ -192,3 +192,117 @@ func (c *WorkerCache) runSnapshot(fn func(st *Store, key []byte, gen uint64) err
 
 	return fn(c.store, c.key, c.gen), reloaded
 }
+
+// WithWrite выполняет запись в SQLite-стор через постоянное соединение и
+// закэшированный мастер-ключ, удерживая файловую блокировку store.enc.lock
+// и BEGIN IMMEDIATE на время транзакции. Если файла стора ещё нет или он в
+// формате SECSTOR2 — возвращает ErrWorkerFallback.
+func (c *WorkerCache) WithWrite(fn func(st *Store, key []byte) (changed bool, err error)) error {
+	p := Path()
+	if p != c.path {
+		c.resetDB()
+		c.path = p
+	}
+	lock, err := acquireLockFile(p + ".lock")
+	if err != nil {
+		return err
+	}
+	defer releaseLockFile(lock)
+
+	fi, err := os.Stat(p)
+	if errors.Is(err, os.ErrNotExist) {
+		c.resetDB()
+		return ErrWorkerFallback
+	}
+	if err != nil {
+		c.resetDB()
+		return err
+	}
+	fid := fileIDOf(fi)
+
+	if c.db == nil || fid != c.fileID {
+		ok, ferr := isSQLiteFile(p)
+		if errors.Is(ferr, os.ErrNotExist) {
+			c.resetDB()
+			return ErrWorkerFallback
+		}
+		if ferr != nil {
+			c.resetDB()
+			return ferr
+		}
+		if !ok {
+			c.resetDB()
+			return ErrWorkerFallback
+		}
+		c.resetDB()
+		d, oerr := openSQL(p, false)
+		if oerr != nil {
+			return oerr
+		}
+		c.db = d
+		c.fileID = fid
+	}
+
+	if c.key == nil {
+		key, backend, kerr := keyring.Load(false)
+		if kerr != nil {
+			return kerr
+		}
+		c.key, c.backend = key, backend
+	}
+
+	if err := c.db.begin(true); err != nil {
+		if errors.Is(err, errNotSQLite) {
+			c.resetDB()
+			return ErrWorkerFallback
+		}
+		return err
+	}
+	defer func() {
+		if c.db != nil && c.db.inTx {
+			_, _ = c.db.conn.ExecContext(bg, "ROLLBACK")
+			c.db.inTx = false
+		}
+	}()
+
+	var dv int64
+	if err := c.db.conn.QueryRowContext(bg, "PRAGMA data_version").Scan(&dv); err != nil {
+		se := sqlErr("data_version", err)
+		if errors.Is(se, errNotSQLite) {
+			c.resetDB()
+			return ErrWorkerFallback
+		}
+		return se
+	}
+	if c.store == nil || dv != c.dataVersion {
+		st, cerr := c.reloadCatalog()
+		if cerr != nil {
+			if errors.Is(cerr, errNotSQLite) {
+				c.resetDB()
+				return ErrWorkerFallback
+			}
+			return cerr
+		}
+		c.store = st
+		c.dataVersion = dv
+		c.gen++
+	}
+
+	changed, err := fn(c.store, c.key)
+	if err != nil {
+		c.store = nil // fn могла частично изменить карту до ошибки
+		return err
+	}
+	if !changed {
+		return nil
+	}
+	if err := c.db.commit(c.store, c.key, false); err != nil {
+		c.store = nil
+		return err
+	}
+	// После коммита сбрасываем кэш каталога, чтобы следующий запрос получил
+	// свежие lazy Value с актуальными payload id из базы (~1 мс).
+	c.store = nil
+	c.gen++
+	return nil
+}

@@ -60,9 +60,16 @@ const KIND_COLOR: Record<string, string> = {
   file: "border-zinc-600 bg-zinc-800/60 text-zinc-400",
 };
 
+const shortDateCache = new Map<string, string>();
+
 function formatShortDate(iso: string): string {
+  const cached = shortDateCache.get(iso);
+  if (cached !== undefined) return cached;
   const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? "Invalid Date" : SHORT_DATE.format(d);
+  const formatted = Number.isNaN(d.getTime()) ? "Invalid Date" : SHORT_DATE.format(d);
+  if (shortDateCache.size > 10_000) shortDateCache.clear();
+  shortDateCache.set(iso, formatted);
+  return formatted;
 }
 
 interface IndexedEntry {
@@ -207,27 +214,10 @@ export const SecretList = memo(function SecretList() {
   );
 
   const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
-  const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
-
-  useEffect(() => {
-    if (!scrollEl) return;
-    setViewportHeight(scrollEl.clientHeight);
-    setScrollTop(scrollEl.scrollTop);
-    const ro = new ResizeObserver(() => {
-      setViewportHeight(scrollEl.clientHeight);
-    });
-    ro.observe(scrollEl);
-    return () => ro.disconnect();
-  }, [scrollEl]);
-
-  useEffect(() => {
-    if (scrollEl) {
-      scrollEl.scrollTop = 0;
-      setScrollTop(0);
-    }
-  }, [filter, scrollEl]);
+  const scrollTopRef = useRef(0);
+  const rafRef = useRef<number | null>(null);
 
   const indexedProjects = useMemo<IndexedProject[]>(() => {
     if (!data) return [];
@@ -297,9 +287,75 @@ export const SecretList = memo(function SecretList() {
     return { items: flat, sectionHeaders: headers, sectionEnds: ends, totalHeight: offset };
   }, [indexedProjects, filter]);
 
+  const layoutRef = useRef({ items, sectionHeaders, sectionEnds, viewportHeight });
+  layoutRef.current = { items, sectionHeaders, sectionEnds, viewportHeight };
+
+  const computeWindow = useCallback((top: number) => {
+    const { items: list, sectionHeaders: hdrs, sectionEnds: ends, viewportHeight: vh } = layoutRef.current;
+    const effectiveHeight = vh || window.innerHeight || 800;
+    const effectiveScrollTop = Math.max(0, top);
+    const firstVisible = findFirstVisible(list, effectiveScrollTop);
+    const endVisible = findEndVisible(list, effectiveScrollTop + effectiveHeight);
+    const startIdx = Math.max(0, firstVisible - OVERSCAN);
+    const endIdx = Math.min(list.length, endVisible + OVERSCAN);
+    let stickyIdx = -1;
+    let stickyOffset = 0;
+    if (effectiveScrollTop > 0 && list.length > 0) {
+      const firstIdx = Math.min(firstVisible, list.length - 1);
+      const active = hdrs[list[firstIdx].sectionIndex];
+      if (active && effectiveScrollTop > active.top) {
+        stickyIdx = active.sectionIndex;
+        stickyOffset = Math.min(0, ends[active.sectionIndex] - effectiveScrollTop - HEADER_HEIGHT);
+      }
+    }
+    return { startIdx, endIdx, stickyIdx, stickyOffset };
+  }, []);
+
+  const [win, setWin] = useState(() => computeWindow(0));
+
+  const syncWindow = useCallback(
+    (top: number) => {
+      scrollTopRef.current = top;
+      const next = computeWindow(top);
+      setWin((prev) =>
+        prev.startIdx === next.startIdx &&
+        prev.endIdx === next.endIdx &&
+        prev.stickyIdx === next.stickyIdx &&
+        prev.stickyOffset === next.stickyOffset
+          ? prev
+          : next,
+      );
+    },
+    [computeWindow],
+  );
+
   useEffect(() => {
-    if (scrollEl) setScrollTop(scrollEl.scrollTop);
-  }, [scrollEl, totalHeight]);
+    if (!scrollEl) return;
+    setViewportHeight(scrollEl.clientHeight);
+    syncWindow(scrollEl.scrollTop);
+    const ro = new ResizeObserver(() => {
+      setViewportHeight(scrollEl.clientHeight);
+    });
+    ro.observe(scrollEl);
+    return () => {
+      ro.disconnect();
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, [scrollEl, syncWindow]);
+
+  useEffect(() => {
+    if (scrollEl) {
+      scrollEl.scrollTop = 0;
+      syncWindow(0);
+    }
+  }, [filter, scrollEl, syncWindow]);
+
+  useEffect(() => {
+    syncWindow(scrollEl ? scrollEl.scrollTop : scrollTopRef.current);
+  }, [items, viewportHeight, scrollEl, syncWindow]);
 
   const openMenu = useCallback((x: number, y: number, project: string, entry: SecretEntry) => {
     setMenu({ x, y, project, entry });
@@ -307,10 +363,20 @@ export const SecretList = memo(function SecretList() {
 
   const closeMenu = useCallback(() => setMenu(null), []);
 
-  const handleScroll = useCallback((e: UIEvent<HTMLDivElement>) => {
-    setScrollTop(e.currentTarget.scrollTop);
-    setMenu((m) => (m ? null : m));
-  }, []);
+  const handleScroll = useCallback(
+    (e: UIEvent<HTMLDivElement>) => {
+      const nextTop = e.currentTarget.scrollTop;
+      scrollTopRef.current = nextTop;
+      setMenu((m) => (m ? null : m));
+      if (rafRef.current === null) {
+        rafRef.current = requestAnimationFrame(() => {
+          rafRef.current = null;
+          syncWindow(scrollTopRef.current);
+        });
+      }
+    },
+    [syncWindow],
+  );
 
   if (loadError) {
     return (
@@ -342,26 +408,10 @@ export const SecretList = memo(function SecretList() {
     );
   }
 
-  const effectiveHeight = viewportHeight || window.innerHeight || 800;
-  // Не зажимаем по totalHeight - effectiveHeight: ниже списка в том же
-  // контейнере лежит строка-подсказка и pb-4 (~44px), поэтому реальный scrollTop
-  // внизу больше этой разницы, и зажим замораживал бы sticky-заголовок.
-  const effectiveScrollTop = Math.max(0, scrollTop);
-  const firstVisible = findFirstVisible(items, effectiveScrollTop);
-  const endVisible = findEndVisible(items, effectiveScrollTop + effectiveHeight);
-  const startIdx = Math.max(0, firstVisible - OVERSCAN);
-  const endIdx = Math.min(items.length, endVisible + OVERSCAN);
-
-  let stickyHeader: HeaderItem | null = null;
-  let stickyOffset = 0;
-  if (effectiveScrollTop > 0 && items.length > 0) {
-    const firstIdx = Math.min(firstVisible, items.length - 1);
-    const active = sectionHeaders[items[firstIdx].sectionIndex];
-    if (active && effectiveScrollTop > active.top) {
-      stickyHeader = active;
-      stickyOffset = Math.min(0, sectionEnds[active.sectionIndex] - effectiveScrollTop - HEADER_HEIGHT);
-    }
-  }
+  const startIdx = Math.min(win.startIdx, items.length);
+  const endIdx = Math.min(win.endIdx, items.length);
+  const stickyHeader = win.stickyIdx >= 0 ? (sectionHeaders[win.stickyIdx] ?? null) : null;
+  const stickyOffset = win.stickyOffset;
 
   return (
     <>
@@ -475,6 +525,7 @@ const SecretRow = memo(function SecretRow({
   top: number;
   onContextMenu: (x: number, y: number, project: string, entry: SecretEntry) => void;
 }) {
+  const [hovered, setHovered] = useState(false);
   const kind = entry.meta?.kind;
   const isTotp = kind === "totp";
   const isBinary = isBinaryEntry(entry);
@@ -483,6 +534,8 @@ const SecretRow = memo(function SecretRow({
     <div
       style={{ top }}
       className="group absolute inset-x-0 flex h-8 cursor-default items-center gap-2 border-b border-zinc-900 px-4 hover:bg-zinc-900"
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
       onClick={() => void copySecretValue(project, entry)}
       onContextMenu={(e) => {
         e.preventDefault();
@@ -506,30 +559,32 @@ const SecretRow = memo(function SecretRow({
       {entry.meta?.note && <span className="truncate text-[11px] text-zinc-500">{entry.meta.note}</span>}
 
       <span className="ml-auto flex shrink-0 items-center gap-2">
-        <span
-          className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100"
-          onClick={(e) => e.stopPropagation()}
-        >
-          <IconButton
-            title="Поделиться ссылкой"
-            onClick={() => useApp.getState().openDialog({ type: "share", project, key: entry.key })}
+        {hovered && (
+          <span
+            className="flex items-center gap-0.5"
+            onClick={(e) => e.stopPropagation()}
           >
-            <Share size={12} />
-          </IconButton>
-          <IconButton
-            title="Редактировать"
-            onClick={() => useApp.getState().openDialog({ type: "edit", project, entry })}
-          >
-            <Pencil size={12} />
-          </IconButton>
-          <IconButton
-            title="Удалить"
-            className="hover:text-red-400"
-            onClick={() => void removeSecret(project, entry)}
-          >
-            <Trash2 size={12} />
-          </IconButton>
-        </span>
+            <IconButton
+              title="Поделиться ссылкой"
+              onClick={() => useApp.getState().openDialog({ type: "share", project, key: entry.key })}
+            >
+              <Share size={12} />
+            </IconButton>
+            <IconButton
+              title="Редактировать"
+              onClick={() => useApp.getState().openDialog({ type: "edit", project, entry })}
+            >
+              <Pencil size={12} />
+            </IconButton>
+            <IconButton
+              title="Удалить"
+              className="hover:text-red-400"
+              onClick={() => void removeSecret(project, entry)}
+            >
+              <Trash2 size={12} />
+            </IconButton>
+          </span>
+        )}
         {kind && (
           <span
             className={cn(

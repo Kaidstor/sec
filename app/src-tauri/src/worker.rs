@@ -9,6 +9,8 @@ pub struct RawOutput {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
+    pub gen: u64,
+    pub unchanged: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -22,6 +24,14 @@ pub enum WorkerAttempt {
 struct WorkerRequest<'a> {
     id: u64,
     args: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stdin: Option<&'a str>,
+    #[serde(rename = "hasStdin", skip_serializing_if = "std::ops::Not::not")]
+    has_stdin: bool,
+    #[serde(rename = "sinceGen", skip_serializing_if = "Option::is_none")]
+    since_gen: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    compact: bool,
 }
 
 #[derive(Deserialize, Debug, PartialEq, Eq)]
@@ -35,21 +45,57 @@ struct WorkerResponse {
     stdout: String,
     #[serde(default)]
     stderr: String,
+    #[serde(default)]
+    gen: u64,
+    #[serde(default)]
+    unchanged: bool,
 }
 
 pub fn is_worker_eligible(args: &[String], has_stdin: bool) -> bool {
-    if has_stdin {
-        return false;
-    }
     let is_target = |s: &str| !s.is_empty() && !s.starts_with('-');
     let strs: Vec<&str> = args.iter().map(String::as_str).collect();
+    if has_stdin {
+        return match strs.as_slice() {
+            ["set", reference, rest @ ..] if is_target(reference) => !rest.iter().any(|a| {
+                *a == "--from-file"
+                    || *a == "-from-file"
+                    || a.starts_with("--from-file=")
+                    || *a == "--clipboard"
+                    || *a == "-clipboard"
+                    || *a == "--clear"
+                    || *a == "-clear"
+                    || *a == "-h"
+                    || *a == "--help"
+            }),
+            _ => false,
+        };
+    }
     match strs.as_slice() {
         ["ls", "--json"] => true,
         ["ls", proj, "--json"] if is_target(proj) => true,
-        ["get", reference, "--json"] if is_target(reference) => true,
-        ["get", reference, "--peek"] if is_target(reference) => true,
+        ["version", "--json"] => true,
+        ["get", reference, "--json"]
+        | ["get", reference, "--peek"]
+        | ["get", reference, "--fingerprint"]
+            if is_target(reference) =>
+        {
+            true
+        }
+        ["get", reference, "--prev", n, "--json"]
+            if is_target(reference) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            true
+        }
         ["otp", reference, "--json"] if is_target(reference) => true,
         ["history", reference, "--json"] if is_target(reference) => true,
+        ["gen", reference, rest @ ..] if is_target(reference) => {
+            !rest.iter().any(|a| *a == "-h" || *a == "--help")
+        }
+        ["meta", reference, rest @ ..] if is_target(reference) && !rest.is_empty() => {
+            !rest.iter().any(|a| *a == "-h" || *a == "--help")
+        }
+        ["rm", reference] if is_target(reference) => true,
+        ["undo", reference] | ["redo", reference] if is_target(reference) => true,
         _ => false,
     }
 }
@@ -85,12 +131,26 @@ impl WorkerProcess {
         })
     }
 
-    fn call(&mut self, id: u64, args: &[String]) -> Option<WorkerResponse> {
-        let stdin = self.stdin.as_mut()?;
-        let payload = serde_json::to_string(&WorkerRequest { id, args }).ok()?;
-        stdin.write_all(payload.as_bytes()).ok()?;
-        stdin.write_all(b"\n").ok()?;
-        stdin.flush().ok()?;
+    fn call(
+        &mut self,
+        id: u64,
+        args: &[String],
+        stdin: Option<&str>,
+        since_gen: Option<u64>,
+    ) -> Option<WorkerResponse> {
+        let stdin_pipe = self.stdin.as_mut()?;
+        let payload = serde_json::to_string(&WorkerRequest {
+            id,
+            args,
+            stdin,
+            has_stdin: stdin.is_some(),
+            since_gen,
+            compact: true,
+        })
+        .ok()?;
+        stdin_pipe.write_all(payload.as_bytes()).ok()?;
+        stdin_pipe.write_all(b"\n").ok()?;
+        stdin_pipe.flush().ok()?;
 
         let mut line = String::new();
         let n = self.stdout.read_line(&mut line).ok()?;
@@ -152,7 +212,18 @@ impl SecWorker {
         inner.process = None;
     }
 
-    pub fn try_run(&self, bin: &Path, args: &[String]) -> WorkerAttempt {
+    pub fn prewarm(&self, bin: &Path) {
+        let ls = vec!["ls".into(), "--json".into()];
+        let _ = self.try_run(bin, &ls, None, None);
+    }
+
+    pub fn try_run(
+        &self,
+        bin: &Path,
+        args: &[String],
+        stdin: Option<&str>,
+        since_gen: Option<u64>,
+    ) -> WorkerAttempt {
         let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
 
         if let Some(disabled) = inner.disabled_for.as_deref() {
@@ -181,7 +252,10 @@ impl SecWorker {
             let id = inner.next_id;
             inner.next_id = inner.next_id.wrapping_add(1).max(1);
 
-            let resp = inner.process.as_mut().and_then(|p| p.call(id, args));
+            let resp = inner
+                .process
+                .as_mut()
+                .and_then(|p| p.call(id, args, stdin, since_gen));
             if let Some(resp) = resp {
                 if let Some(proc) = inner.process.as_mut() {
                     proc.served_any = true;
@@ -193,6 +267,8 @@ impl SecWorker {
                     exit_code: resp.exit,
                     stdout: resp.stdout,
                     stderr: resp.stderr,
+                    gen: resp.gen,
+                    unchanged: resp.unchanged,
                 });
             }
 
@@ -257,31 +333,46 @@ mod tests {
     }
 
     #[test]
-    fn eligibility_matches_only_readonly_commands_without_stdin() {
+    fn eligibility_matches_supported_commands() {
         for args in [
             vec!["ls", "--json"],
             vec!["ls", "app", "--json"],
             vec!["ls", "app@prod", "--json"],
+            vec!["version", "--json"],
             vec!["get", "app/KEY", "--json"],
             vec!["get", "app/KEY", "--peek"],
+            vec!["get", "app/KEY", "--fingerprint"],
+            vec!["get", "app/KEY", "--prev", "1", "--json"],
             vec!["otp", "app/TOTP", "--json"],
             vec!["history", "app/KEY", "--json"],
+            vec!["gen", "app/KEY", "--len", "32", "--clip"],
+            vec!["meta", "app/KEY", "--note", "desc"],
+            vec!["rm", "app/KEY"],
+            vec!["undo", "app/KEY"],
+            vec!["redo", "app/KEY"],
         ] {
             let args: Vec<String> = args.into_iter().map(String::from).collect();
             assert!(is_worker_eligible(&args, false), "expected eligible: {args:?}");
-            assert!(!is_worker_eligible(&args, true), "stdin must disable worker: {args:?}");
+            assert!(!is_worker_eligible(&args, true), "stdin must disable non-set worker cmd: {args:?}");
         }
+
+        assert!(is_worker_eligible(
+            &["set".into(), "app/KEY".into(), "--stdin".into()],
+            true
+        ));
+        assert!(!is_worker_eligible(
+            &["set".into(), "app/KEY".into(), "--from-file".into(), "a".into()],
+            true
+        ));
 
         for args in [
             vec!["ls"],
             vec!["ls", "--all", "--json"],
             vec!["get", "app/KEY", "--clip"],
             vec!["get", "app/KEY", "--once", "--json"],
-            vec!["get", "app/KEY", "--prev", "1", "--json"],
             vec!["set", "app/KEY", "--stdin"],
-            vec!["rm", "app/KEY"],
+            vec!["rm", "app", "--all"],
             vec!["share", "ls", "--json"],
-            vec!["version", "--json"],
         ] {
             let args: Vec<String> = args.into_iter().map(String::from).collect();
             assert!(!is_worker_eligible(&args, false), "expected ineligible: {args:?}");
@@ -292,7 +383,7 @@ mod tests {
     fn parses_valid_responses_and_rejects_mismatched_or_garbage_lines() {
         assert_eq!(
             parse_response_line(
-                r#"{"id":7,"exit":0,"stdout":"{\"v\":1}","stderr":""}"#,
+                r#"{"id":7,"exit":0,"stdout":"{\"v\":1}","stderr":"","gen":4}"#,
                 7
             ),
             Some(WorkerResponse {
@@ -301,6 +392,8 @@ mod tests {
                 exit: 0,
                 stdout: r#"{"v":1}"#.into(),
                 stderr: String::new(),
+                gen: 4,
+                unchanged: false,
             })
         );
         assert_eq!(
@@ -311,6 +404,8 @@ mod tests {
                 exit: 0,
                 stdout: String::new(),
                 stderr: String::new(),
+                gen: 0,
+                unchanged: false,
             })
         );
         assert_eq!(parse_response_line(r#"{"id":9,"exit":0}"#, 8), None);
@@ -336,7 +431,7 @@ while IFS= read -r line; do
       printf '{{"id":%s,"fallback":true}}\n' "$id"
       ;;
     *)
-      printf '{{"id":%s,"exit":0,"stdout":"ok-%s","stderr":""}}\n' "$id" "$id"
+      printf '{{"id":%s,"exit":0,"stdout":"ok-%s","stderr":"","gen":1}}\n' "$id" "$id"
       ;;
   esac
 done
@@ -349,20 +444,27 @@ done
         let hotp = vec!["otp".into(), "hotp/K".into(), "--json".into()];
 
         assert_eq!(
-            worker.try_run(&script.path, &ls),
+            worker.try_run(&script.path, &ls, None, None),
             WorkerAttempt::Output(RawOutput {
                 exit_code: 0,
                 stdout: "ok-1".into(),
                 stderr: String::new(),
+                gen: 1,
+                unchanged: false,
             })
         );
-        assert_eq!(worker.try_run(&script.path, &hotp), WorkerAttempt::Fallback);
         assert_eq!(
-            worker.try_run(&script.path, &ls),
+            worker.try_run(&script.path, &hotp, None, None),
+            WorkerAttempt::Fallback
+        );
+        assert_eq!(
+            worker.try_run(&script.path, &ls, None, None),
             WorkerAttempt::Output(RawOutput {
                 exit_code: 0,
                 stdout: "ok-3".into(),
                 stderr: String::new(),
+                gen: 1,
+                unchanged: false,
             })
         );
 
@@ -389,12 +491,21 @@ exit 2
 
         let worker = SecWorker::new();
         let ls = vec!["ls".into(), "--json".into()];
-        assert_eq!(worker.try_run(&script.path, &ls), WorkerAttempt::Fallback);
-        assert_eq!(worker.try_run(&script.path, &ls), WorkerAttempt::Fallback);
+        assert_eq!(
+            worker.try_run(&script.path, &ls, None, None),
+            WorkerAttempt::Fallback
+        );
+        assert_eq!(
+            worker.try_run(&script.path, &ls, None, None),
+            WorkerAttempt::Fallback
+        );
         assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 1);
 
         worker.reset();
-        assert_eq!(worker.try_run(&script.path, &ls), WorkerAttempt::Fallback);
+        assert_eq!(
+            worker.try_run(&script.path, &ls, None, None),
+            WorkerAttempt::Fallback
+        );
         assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 2);
         let _ = fs::remove_file(&count_file);
     }
@@ -415,20 +526,24 @@ exit 0
         let worker = SecWorker::new();
         let ls = vec!["ls".into(), "--json".into()];
         assert_eq!(
-            worker.try_run(&script.path, &ls),
+            worker.try_run(&script.path, &ls, None, None),
             WorkerAttempt::Output(RawOutput {
                 exit_code: 0,
                 stdout: "alive-1".into(),
                 stderr: String::new(),
+                gen: 0,
+                unchanged: false,
             })
         );
         // Second call sees EOF from dead warm worker, respawns once, and succeeds.
         assert_eq!(
-            worker.try_run(&script.path, &ls),
+            worker.try_run(&script.path, &ls, None, None),
             WorkerAttempt::Output(RawOutput {
                 exit_code: 0,
                 stdout: "alive-3".into(),
                 stderr: String::new(),
+                gen: 0,
+                unchanged: false,
             })
         );
     }
@@ -438,6 +553,9 @@ exit 0
         let worker = SecWorker::new();
         let missing = Path::new("/nonexistent/sec-binary-for-test");
         let ls = vec!["ls".into(), "--json".into()];
-        assert_eq!(worker.try_run(missing, &ls), WorkerAttempt::BinaryNotFound);
+        assert_eq!(
+            worker.try_run(missing, &ls, None, None),
+            WorkerAttempt::BinaryNotFound
+        );
     }
 }

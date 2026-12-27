@@ -816,3 +816,49 @@ func TestOpenRejectsGarbageAndForeignSQLite(t *testing.T) {
 		t.Fatal("запись в чужую базу должна отвергаться")
 	}
 }
+
+// Регрессия sync: PreloadAll() перед Commit() не должен сбрасывать payload id
+// неизменённых секретов и вызывать полную перешифровку всей SQLite-базы.
+func TestPreloadBeforeCommitReusesUnchangedPayloads(t *testing.T) {
+	testEnv(t)
+	st, _, _, err := Begin(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Put(st.Project("app"), "KEEP", "unchanged-secret-value")
+	Put(st.Project("app"), "CHANGE", "v1")
+	if err := st.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	st1, _, _, err := Begin(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keepIDBefore := st1.Projects["app"]["KEEP"].Val.id
+	if keepIDBefore == "" {
+		st1.Close()
+		t.Fatal("ожидался непустой payload id у KEEP")
+	}
+	// Имитируем sec sync: MarshalPortable вызывает PreloadAll() до Commit().
+	if _, err := MarshalPortable(st1); err != nil {
+		st1.Close()
+		t.Fatal(err)
+	}
+	Put(st1.Project("app"), "CHANGE", "v2")
+	if err := st1.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	st2, _, _, err := Open(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	if got := st2.Projects["app"]["KEEP"].Val.id; got != keepIDBefore {
+		t.Fatalf("неизменённый KEEP был перезаписан после PreloadAll+Commit: id %s → %s", keepIDBefore, got)
+	}
+	if v, err := st2.Projects["app"]["CHANGE"].Val.Load(); err != nil || v != "v2" {
+		t.Fatalf("CHANGE после Commit: %q (%v)", v, err)
+	}
+}

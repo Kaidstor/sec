@@ -25,3 +25,8 @@ tauri-plugin-updater = "2"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSPasteboard", "NSPasteboardItem"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSString"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

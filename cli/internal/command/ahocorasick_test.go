@@ -1,6 +1,9 @@
 package command
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestAhoCorasickOverlapsAndPriority(t *testing.T) {
 	// buildReplacements сортирует по убыванию длины, затем лексикографически.
@@ -59,5 +62,30 @@ func TestAhoCorasickPlaceholderNotReMatched(t *testing.T) {
 	}
 	if hit["a/WORD"] {
 		t.Error("a/WORD не должен был сработать")
+	}
+}
+
+func TestAhoCorasickLargeOverlappingChain(t *testing.T) {
+	// Длинная цепочка перекрытий в одной строке: проверка корректности и отсутствия O(M²).
+	values := map[string][]string{
+		"abcd": {"p/A"},
+		"cdef": {"p/B"},
+		"efgh": {"p/C"},
+		"ghab": {"p/D"},
+	}
+	repls := buildReplacements(values, false)
+	pats := make([]string, len(repls))
+	for i, rp := range repls {
+		pats[i] = rp.value
+	}
+	ac := newAhoCorasick(pats)
+	in := strings.Repeat("abcdefgh", 2000)
+	hit := map[string]bool{}
+	got := ac.replaceAll(in, repls, hit)
+	// Все паттерны длины 4: по лексикографическому порядку побеждает "abcd" (idx 0),
+	// затем "efgh" (idx 2) — каждое повторение "abcdefgh" заменяется целиком.
+	want := strings.Repeat("[redacted:p/A][redacted:p/C]", 2000)
+	if got != want {
+		t.Fatalf("chain mismatch: len=%d want=%d prefix=%q", len(got), len(want), got[:min(80, len(got))])
 	}
 }

@@ -116,16 +116,23 @@ func reportScanSkips(skips scanSkips, minLen int) {
 
 // collectBinaryValues — сырые байты и base64-представление бинарных секретов.
 // Утёкший на диск файл ищется по сырым байтам, а вставленный в YAML/лог base64
-// — отдельно через bytes.Contains без раздувания бора Ахо–Корасик.
+// — отдельно через префиксный Ахо–Корасик с полной сверкой. Пределы maxRaw/maxB64
+// (> 0) отсеивают по каталогу бинарники крупнее любой цели без расшифровки.
 func collectBinaryValues(st *store.Store, sc storeScope) (bins, b64s map[string][]string) {
+	return collectBinaryValuesBounded(st, sc, -1, -1)
+}
+
+func collectBinaryValuesBounded(st *store.Store, sc storeScope, maxRaw, maxB64 int) (bins, b64s map[string][]string) {
 	bins = map[string][]string{}
 	b64s = map[string][]string{}
 	add := func(v store.Version, ref string) {
 		if v.Enc != store.EncB64 {
 			return
 		}
-		needRaw := v.Val.DecodedLen() >= sc.minLen
-		needB64 := v.Val.Chars() >= sc.minLen
+		rawLen := v.Val.DecodedLen()
+		b64Len := v.Val.Chars()
+		needRaw := rawLen >= sc.minLen && (maxRaw < 0 || rawLen <= maxRaw)
+		needB64 := b64Len >= sc.minLen && (maxB64 < 0 || b64Len <= maxB64)
 		if !needRaw && !needB64 {
 			return
 		}
@@ -160,6 +167,41 @@ func collectBinaryValues(st *store.Store, sc storeScope) (bins, b64s map[string]
 	return bins, b64s
 }
 
+// binaryCatalogBounds оценивает по каталогу (без расшифровки), есть ли в сторе
+// бинарные секреты и какой максимальный размер base64 понадобится загрузить под
+// текущие цели сканирования.
+func binaryCatalogBounds(st *store.Store, sc storeScope, maxRaw, maxB64 int) (hasAny bool, needMaxB64 int) {
+	check := func(v store.Version) {
+		if v.Enc != store.EncB64 {
+			return
+		}
+		rawLen := v.Val.DecodedLen()
+		b64Len := v.Val.Chars()
+		if rawLen >= sc.minLen || b64Len >= sc.minLen {
+			hasAny = true
+		}
+		needRaw := rawLen >= sc.minLen && (maxRaw < 0 || rawLen <= maxRaw)
+		needB64 := b64Len >= sc.minLen && (maxB64 < 0 || b64Len <= maxB64)
+		if (needRaw || needB64) && b64Len > needMaxB64 {
+			needMaxB64 = b64Len
+		}
+	}
+	for _, keys := range st.Projects {
+		for _, sec := range keys {
+			if sec.Ref != "" || (sec.IsConfig() && !sc.includeConfig) {
+				continue
+			}
+			check(store.Version{Val: sec.Val, Enc: sec.Enc})
+			if sc.withHistory {
+				for _, v := range sec.History {
+					check(v)
+				}
+			}
+		}
+	}
+	return hasAny, needMaxB64
+}
+
 func scanCommand(args []string) int {
 	fs := newFlagSet("scan")
 	var staged bool
@@ -173,45 +215,51 @@ func scanCommand(args []string) int {
 	// как в redact: иначе флаг уезжает в пути и падает «lstat --min».
 	paths := collectPositionals(fs, args)
 
-	st, _, _, err := store.Open(false)
-	if err != nil {
-		dieStore(err)
-	}
-	if err := st.Preload(store.PreloadOptions{IncludeHistory: withHistory}); err != nil {
-		dieStore(err)
-	}
-
 	scope := storeScope{minLen: minLen, withHistory: withHistory, includeConfig: includeConfig}
-	values, skips := collectStoreValues(st, scope)
-	bins, b64s := collectBinaryValues(st, scope)
-	st.Close() // дальше обход файлов, git и stdin — снимок стора не держим
-	if len(values) == 0 && len(bins) == 0 && len(b64s) == 0 {
-		warnf("нет значений для поиска (все короче --min либо стор пуст)")
-		emit(map[string]any{"leaks": []scanLeak{}})
-		return 0
-	}
-	reportScanSkips(skips, minLen)
 
-	matcher := newScanMatcher(values, bins, b64s)
-	var leaks []leak
+	var (
+		stagedDiff       []byte
+		stagedBatchPaths []string
+		stagedFallPaths  []string
+		isStdin          bool
+		scanFiles        []string
+		maxBinTarget     int
+		maxB64Target     int
+		err              error
+	)
 
+	// Цели собираем ДО store.Open, чтобы не держать снимок SQLite на время
+	// обхода ФС или git; для stdin-пайпа размер заранее неизвестен и чтение
+	// идёт строго ПОСЛЕ st.Close() (см. TestReadSnapshotClosedBeforeInput).
 	switch {
 	case staged:
-		leaks = append(matcher.scanStaged(), matcher.scanStagedBinaries()...)
-	case len(paths) == 1 && paths[0] == "-":
-		data, rerr := io.ReadAll(io.LimitReader(os.Stdin, scanMaxFileBytes))
-		if rerr != nil {
-			dieK(kindIO, "чтение stdin: %v", rerr)
+		stagedDiff, err = exec.Command("git", "diff", "--cached", "-U0").Output()
+		if err != nil {
+			dieK(kindIO, "git diff --cached: %v (это git-репозиторий?)", err)
 		}
-		leaks = matcher.scanData("stdin", data)
+		maxB64Target = maxDiffAddedLineLen(stagedDiff)
+		stagedBatchPaths, stagedFallPaths, maxBinTarget = inspectStagedBinaries()
+	case len(paths) == 1 && paths[0] == "-":
+		isStdin = true
+		if fi, serr := os.Stdin.Stat(); serr == nil && fi.Mode().IsRegular() {
+			sz := fi.Size()
+			if sz > scanMaxFileBytes {
+				sz = scanMaxFileBytes
+			}
+			maxBinTarget = int(sz)
+			maxB64Target = int(sz)
+		} else {
+			maxBinTarget = scanMaxFileBytes
+			maxB64Target = scanMaxFileBytes
+		}
 	case len(paths) == 0:
 		die("укажи пути, - для stdin или --staged")
 	default:
 		ownFiles := store.NewOwnFileMatcher()
 		for _, root := range paths {
-			filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-				if err != nil {
-					warnf("%s: %v", path, err)
+			filepath.WalkDir(root, func(path string, d os.DirEntry, werr error) error {
+				if werr != nil {
+					warnf("%s: %v", path, werr)
 					return nil
 				}
 				if d.IsDir() {
@@ -223,9 +271,63 @@ func scanCommand(args []string) int {
 				if ownFiles.Match(path) || strings.HasPrefix(d.Name(), "audit.jsonl") {
 					return nil
 				}
-				leaks = append(leaks, matcher.scanFile(path)...)
+				fi, serr := d.Info()
+				if serr != nil || fi.Size() > scanMaxFileBytes {
+					return nil
+				}
+				if int(fi.Size()) > maxBinTarget {
+					maxBinTarget = int(fi.Size())
+				}
+				scanFiles = append(scanFiles, path)
 				return nil
 			})
+		}
+		maxB64Target = maxBinTarget
+	}
+
+	st, _, _, err := store.Open(false)
+	if err != nil {
+		dieStore(err)
+	}
+	hasStoreBin, needMaxB64 := binaryCatalogBounds(st, scope, maxBinTarget, maxB64Target)
+	preloadOpts := store.PreloadOptions{IncludeHistory: withHistory}
+	if needMaxB64 == 0 {
+		preloadOpts.SkipBinary = true
+	} else {
+		preloadOpts.MaxBinaryBytes = needMaxB64
+	}
+	if err := st.Preload(preloadOpts); err != nil {
+		st.Close()
+		dieStore(err)
+	}
+
+	values, skips := collectStoreValues(st, scope)
+	bins, b64s := collectBinaryValuesBounded(st, scope, maxBinTarget, maxB64Target)
+	st.Close() // дальше обход файлов, git и stdin — снимок стора не держим
+	if len(values) == 0 && len(bins) == 0 && len(b64s) == 0 && !hasStoreBin {
+		warnf("нет значений для поиска (все короче --min либо стор пуст)")
+		emit(map[string]any{"leaks": []scanLeak{}})
+		return 0
+	}
+	reportScanSkips(skips, minLen)
+
+	matcher := newScanMatcher(values, bins, b64s)
+	var leaks []leak
+
+	if len(values) > 0 || len(bins) > 0 || len(b64s) > 0 {
+		switch {
+		case staged:
+			leaks = append(matcher.scanStagedDiff(stagedDiff), matcher.scanStagedBlobs(stagedBatchPaths, stagedFallPaths)...)
+		case isStdin:
+			data, rerr := io.ReadAll(io.LimitReader(os.Stdin, scanMaxFileBytes))
+			if rerr != nil {
+				dieK(kindIO, "чтение stdin: %v", rerr)
+			}
+			leaks = matcher.scanData("stdin", data)
+		default:
+			for _, path := range scanFiles {
+				leaks = append(leaks, matcher.scanFile(path)...)
+			}
 		}
 	}
 
@@ -250,13 +352,99 @@ type binPattern struct {
 	refs []string
 }
 
+const binPrefixLen = 32
+
+type prefixIndex struct {
+	ac     *ahoCorasick
+	groups [][]int
+}
+
+func buildPrefixIndex(pats []binPattern) prefixIndex {
+	if len(pats) == 0 {
+		return prefixIndex{}
+	}
+	byPref := make(map[string]int, len(pats))
+	var prefs []string
+	var groups [][]int
+	for i, bp := range pats {
+		if len(bp.raw) == 0 {
+			continue
+		}
+		plen := len(bp.raw)
+		if plen > binPrefixLen {
+			plen = binPrefixLen
+		}
+		pref := string(bp.raw[:plen])
+		if idx, ok := byPref[pref]; ok {
+			groups[idx] = append(groups[idx], i)
+		} else {
+			byPref[pref] = len(prefs)
+			prefs = append(prefs, pref)
+			groups = append(groups, []int{i})
+		}
+	}
+	return prefixIndex{ac: newAhoCorasick(prefs), groups: groups}
+}
+
+func matchBinBytes(data []byte, pats []binPattern, idx prefixIndex, onHit func(patIdx, pos int)) {
+	if idx.ac == nil || len(data) == 0 {
+		return
+	}
+	seen := make([]bool, len(pats))
+	idx.ac.findAllBytes(data, func(m acMatch) {
+		for _, pi := range idx.groups[m.pat] {
+			if seen[pi] {
+				continue
+			}
+			pat := pats[pi].raw
+			if m.start+len(pat) <= len(data) && bytes.Equal(data[m.start:m.start+len(pat)], pat) {
+				seen[pi] = true
+				onHit(pi, m.start)
+			}
+		}
+	})
+}
+
+func matchBinString(text string, pats []binPattern, idx prefixIndex, onHit func(patIdx, pos int)) {
+	if idx.ac == nil || len(text) == 0 {
+		return
+	}
+	seen := make([]bool, len(pats))
+	idx.ac.findAll(text, func(m acMatch) {
+		for _, pi := range idx.groups[m.pat] {
+			if seen[pi] {
+				continue
+			}
+			pat := pats[pi].raw
+			if m.start+len(pat) <= len(text) && stringBytesEqual(text[m.start:m.start+len(pat)], pat) {
+				seen[pi] = true
+				onHit(pi, m.start)
+			}
+		}
+	})
+}
+
+func stringBytesEqual(s string, b []byte) bool {
+	if len(s) != len(b) {
+		return false
+	}
+	for i := 0; i < len(b); i++ {
+		if s[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 type scanMatcher struct {
 	singleAC   *ahoCorasick
 	singleRefs [][]string
 	multiAC    *ahoCorasick
 	multiRefs  [][]string
 	bins       []binPattern
+	binIdx     prefixIndex
 	b64s       []binPattern
+	b64Idx     prefixIndex
 }
 
 func newScanMatcher(values, bins, b64s map[string][]string) *scanMatcher {
@@ -286,12 +474,14 @@ func newScanMatcher(values, bins, b64s map[string][]string) *scanMatcher {
 		for _, raw := range store.SortedKeys(bins) {
 			sm.bins = append(sm.bins, binPattern{raw: []byte(raw), refs: bins[raw]})
 		}
+		sm.binIdx = buildPrefixIndex(sm.bins)
 	}
 	if len(b64s) > 0 {
 		sm.b64s = make([]binPattern, 0, len(b64s))
 		for _, b64 := range store.SortedKeys(b64s) {
 			sm.b64s = append(sm.b64s, binPattern{raw: []byte(b64), refs: b64s[b64]})
 		}
+		sm.b64Idx = buildPrefixIndex(sm.b64s)
 	}
 	return sm
 }
@@ -317,10 +507,10 @@ func scanData(name string, data []byte, values, bins map[string][]string) []leak
 // глубже первых 512 байт), текстовые значения — построчно в текстовых файлах.
 func (sm *scanMatcher) scanData(name string, data []byte) []leak {
 	var out []leak
-	for _, bp := range sm.bins {
-		if bytes.Contains(data, bp.raw) {
-			out = append(out, leak{name, bp.refs})
-		}
+	if sm.binIdx.ac != nil {
+		matchBinBytes(data, sm.bins, sm.binIdx, func(pi, _ int) {
+			out = append(out, leak{name, sm.bins[pi].refs})
+		})
 	}
 	head := data
 	if len(head) > 512 {
@@ -329,13 +519,43 @@ func (sm *scanMatcher) scanData(name string, data []byte) []leak {
 	if bytes.IndexByte(head, 0) >= 0 {
 		return out // бинарник — построчный текстовый скан не имеет смысла
 	}
-	for _, bp := range sm.b64s {
-		if idx := bytes.Index(data, bp.raw); idx >= 0 {
-			line := 1 + bytes.Count(data[:idx], []byte{'\n'})
-			out = append(out, leak{fmt.Sprintf("%s:%d", name, line), bp.refs})
+	if sm.b64Idx.ac != nil {
+		matchBinBytes(data, sm.b64s, sm.b64Idx, func(pi, pos int) {
+			line := 1 + bytes.Count(data[:pos], []byte{'\n'})
+			out = append(out, leak{fmt.Sprintf("%s:%d", name, line), sm.b64s[pi].refs})
+		})
+	}
+	if sm.singleAC != nil {
+		line := 0
+		rest := data
+		for len(rest) > 0 {
+			line++
+			var seg []byte
+			if nl := bytes.IndexByte(rest, '\n'); nl >= 0 {
+				seg = rest[:nl]
+				rest = rest[nl+1:]
+			} else {
+				seg = rest
+				rest = nil
+			}
+			if len(seg) > 0 && seg[len(seg)-1] == '\r' {
+				seg = seg[:len(seg)-1]
+			}
+			if hits := sm.matchLineBytes(seg); len(hits) > 0 {
+				out = append(out, leak{fmt.Sprintf("%s:%d", name, line), hits})
+			}
 		}
 	}
-	return append(out, sm.scanReader(name, bytes.NewReader(data))...)
+	if sm.multiAC != nil && len(data) > 0 {
+		multiData := data
+		if bytes.IndexByte(data, '\r') >= 0 {
+			multiData = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
+		}
+		out = append(out, sm.matchMultiBytes(multiData, func(l int) string {
+			return fmt.Sprintf("%s:%d", name, l)
+		})...)
+	}
+	return out
 }
 
 func (sm *scanMatcher) matchLine(text string) []string {
@@ -344,6 +564,17 @@ func (sm *scanMatcher) matchLine(text string) []string {
 	}
 	var hits []string
 	sm.singleAC.findAll(text, func(m acMatch) {
+		hits = append(hits, sm.singleRefs[m.pat]...)
+	})
+	return hits
+}
+
+func (sm *scanMatcher) matchLineBytes(data []byte) []string {
+	if sm.singleAC == nil || len(data) == 0 {
+		return nil
+	}
+	var hits []string
+	sm.singleAC.findAllBytes(data, func(m acMatch) {
 		hits = append(hits, sm.singleRefs[m.pat]...)
 	})
 	return hits
@@ -361,6 +592,22 @@ func (sm *scanMatcher) matchMulti(text string, loc func(line int) string) []leak
 		}
 		seen[m.pat] = true
 		out = append(out, leak{loc(1 + strings.Count(text[:m.start], "\n")), sm.multiRefs[m.pat]})
+	})
+	return out
+}
+
+func (sm *scanMatcher) matchMultiBytes(data []byte, loc func(line int) string) []leak {
+	if sm.multiAC == nil || len(data) == 0 {
+		return nil
+	}
+	var out []leak
+	seen := make([]bool, len(sm.multiRefs))
+	sm.multiAC.findAllBytes(data, func(m acMatch) {
+		if seen[m.pat] {
+			return
+		}
+		seen[m.pat] = true
+		out = append(out, leak{loc(1 + bytes.Count(data[:m.start], []byte{'\n'})), sm.multiRefs[m.pat]})
 	})
 	return out
 }
@@ -397,15 +644,88 @@ func (sm *scanMatcher) scanReader(name string, r io.Reader) []leak {
 	return out
 }
 
-// scanStaged сканирует добавленные строки из индекса git (то, что вот-вот
+func maxDiffAddedLineLen(out []byte) int {
+	maxLen := 0
+	rest := out
+	for len(rest) > 0 {
+		var line []byte
+		if nl := bytes.IndexByte(rest, '\n'); nl >= 0 {
+			line = rest[:nl]
+			rest = rest[nl+1:]
+		} else {
+			line = rest
+			rest = nil
+		}
+		if len(line) > 1 && line[0] == '+' && !bytes.HasPrefix(line, []byte("+++")) {
+			if n := len(line) - 1; n > maxLen {
+				maxLen = n
+			}
+		}
+	}
+	return maxLen
+}
+
+// inspectStagedBinaries собирает список застейдженных файлов и максимальный размер
+// блобов (через лёгкий git cat-file --batch-check без чтения содержимого).
+func inspectStagedBinaries() (batchPaths, fallbackPaths []string, maxSize int) {
+	// -z: пути разделены NUL и не квотятся (иначе кириллица/пробелы приедут в кавычках)
+	out, err := exec.Command("git", "diff", "--cached", "--name-only", "-z", "--diff-filter=d").Output()
+	if err != nil {
+		return nil, nil, 0
+	}
+	for _, path := range strings.Split(string(out), "\x00") {
+		if path == "" {
+			continue
+		}
+		if strings.ContainsAny(path, "\r\n") {
+			fallbackPaths = append(fallbackPaths, path)
+		} else {
+			batchPaths = append(batchPaths, path)
+		}
+	}
+	if len(fallbackPaths) > 0 {
+		maxSize = scanMaxFileBytes
+	}
+	if len(batchPaths) == 0 {
+		return batchPaths, fallbackPaths, maxSize
+	}
+	var in bytes.Buffer
+	for _, path := range batchPaths {
+		in.WriteByte(':')
+		in.WriteString(path)
+		in.WriteByte('\n')
+	}
+	cmd := exec.Command("git", "cat-file", "--batch-check")
+	cmd.Stdin = &in
+	checkOut, cerr := cmd.Output()
+	if cerr != nil {
+		return batchPaths, fallbackPaths, scanMaxFileBytes
+	}
+	for _, line := range strings.Split(string(checkOut), "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" || strings.HasSuffix(line, " missing") || strings.HasSuffix(line, " ambiguous") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		sz, serr := strconv.ParseInt(fields[2], 10, 64)
+		if serr != nil || sz <= 0 || sz > scanMaxFileBytes {
+			continue
+		}
+		if int(sz) > maxSize {
+			maxSize = int(sz)
+		}
+	}
+	return batchPaths, fallbackPaths, maxSize
+}
+
+// scanStagedDiff сканирует добавленные строки из индекса git (то, что вот-вот
 // уедет в коммит). Разбирает `git diff --cached -U0` по хедерам файлов.
 // Подряд идущие добавленные строки склеиваются в блок — иначе многострочные
 // (файловые) секреты не совпали бы ни с одной отдельной строкой диффа.
-func (sm *scanMatcher) scanStaged() []leak {
-	out, err := exec.Command("git", "diff", "--cached", "-U0").Output()
-	if err != nil {
-		dieK(kindIO, "git diff --cached: %v (это git-репозиторий?)", err)
-	}
+func (sm *scanMatcher) scanStagedDiff(out []byte) []leak {
 	var leaks []leak
 	file, line := "", 0
 	var block []string // текущая пачка добавленных строк
@@ -438,19 +758,20 @@ func (sm *scanMatcher) scanStaged() []leak {
 				fmt.Sscanf(num, "%d", &line)
 			}
 		case strings.HasPrefix(raw, "+") && !strings.HasPrefix(raw, "+++"):
+			added := raw[1:]
 			if sm.multiAC != nil {
 				if len(block) == 0 {
 					blockStart = line
 				}
-				block = append(block, raw[1:])
+				block = append(block, added)
 			}
-			if hits := sm.matchLine(raw[1:]); len(hits) > 0 {
+			if hits := sm.matchLine(added); len(hits) > 0 {
 				leaks = append(leaks, leak{fmt.Sprintf("%s:%d", file, line), hits})
 			}
-			for _, bp := range sm.b64s {
-				if bytes.Contains([]byte(raw[1:]), bp.raw) {
-					leaks = append(leaks, leak{fmt.Sprintf("%s:%d", file, line), bp.refs})
-				}
+			if sm.b64Idx.ac != nil {
+				matchBinString(added, sm.b64s, sm.b64Idx, func(pi, _ int) {
+					leaks = append(leaks, leak{fmt.Sprintf("%s:%d", file, line), sm.b64s[pi].refs})
+				})
 			}
 			line++
 		default:
@@ -461,37 +782,27 @@ func (sm *scanMatcher) scanStaged() []leak {
 	return leaks
 }
 
-// scanStagedBinaries ищет сырые байты бинарных секретов в застейдженных блобах:
-// в тексте diff содержимого бинарных файлов нет («Binary files differ»), поэтому
-// все застейдженные блобы читаются одним вызовом `git cat-file --batch`.
 func (sm *scanMatcher) scanStagedBinaries() []leak {
-	if len(sm.bins) == 0 {
+	if sm.binIdx.ac == nil {
 		return nil
 	}
-	// -z: пути разделены NUL и не квотятся (иначе кириллица/пробелы приедут в кавычках)
-	out, err := exec.Command("git", "diff", "--cached", "--name-only", "-z", "--diff-filter=d").Output()
-	if err != nil {
-		return nil // сам diff уже отработал в scanStaged — здесь молча пропускаем
-	}
-	var batchPaths, fallbackPaths []string
-	for _, path := range strings.Split(string(out), "\x00") {
-		if path == "" {
-			continue
-		}
-		if strings.ContainsAny(path, "\r\n") {
-			fallbackPaths = append(fallbackPaths, path)
-		} else {
-			batchPaths = append(batchPaths, path)
-		}
+	batchPaths, fallbackPaths, _ := inspectStagedBinaries()
+	return sm.scanStagedBlobs(batchPaths, fallbackPaths)
+}
+
+// scanStagedBlobs ищет сырые байты бинарных секретов в застейдженных блобах:
+// в тексте diff содержимого бинарных файлов нет («Binary files differ»), поэтому
+// все застейдженные блобы читаются одним вызовом `git cat-file --batch`.
+func (sm *scanMatcher) scanStagedBlobs(batchPaths, fallbackPaths []string) []leak {
+	if sm.binIdx.ac == nil {
+		return nil
 	}
 
 	var leaks []leak
 	matchBlob := func(path string, blob []byte) {
-		for _, bp := range sm.bins {
-			if bytes.Contains(blob, bp.raw) {
-				leaks = append(leaks, leak{path, bp.refs})
-			}
-		}
+		matchBinBytes(blob, sm.bins, sm.binIdx, func(pi, _ int) {
+			leaks = append(leaks, leak{path, sm.bins[pi].refs})
+		})
 	}
 
 	if len(batchPaths) > 0 {

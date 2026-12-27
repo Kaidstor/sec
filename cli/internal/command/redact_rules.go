@@ -82,6 +82,7 @@ func keyWords(key string) []string {
 // «key» с уточнением не сложится: дешёвый отсев до keyWords, который на JSON-логе
 // зовётся на каждый ключ каждой строки.
 var secretNeedles = []string{"token", "secret", "pass", "pwd", "cred", "dsn", "cookie", "authorization", "key"}
+var secretNeedleAC = newAhoCorasick(secretNeedles)
 
 func sensitiveKey(key string) bool {
 	lower := strings.ToLower(key)
@@ -337,14 +338,16 @@ func pemTail(line string) (string, bool) {
 // отсекают строки, где совпадения заведомо нет.
 func applyRules(line string, st *ruleStats) (string, bool) {
 	line, inPEM := replacePEM(line, st)
-	hasQuote := strings.Contains(line, `"`)
-	if hasQuote && strings.Contains(line, ":") {
-		line = replaceFields(line, reJSONField, matchJSONField, st)
-	}
-	if hasQuote && strings.Contains(line, "=") {
-		line = replaceFields(line, reQuotedEnv, matchQuotedEnv, st)
-	}
-	if strings.ContainsAny(line, "=:") {
+	// Все три field-регэкспа отсеивают ключи через sensitiveKey → secretNeedles;
+	// один байтовый проход отбрасывает 95-99% строк логов до запуска regexp.
+	if strings.ContainsAny(line, "=:") && secretNeedleAC.containsFoldASCII(line) {
+		hasQuote := strings.Contains(line, `"`)
+		if hasQuote && strings.Contains(line, ":") {
+			line = replaceFields(line, reJSONField, matchJSONField, st)
+		}
+		if hasQuote && strings.Contains(line, "=") {
+			line = replaceFields(line, reQuotedEnv, matchQuotedEnv, st)
+		}
 		line = replaceFields(line, rePlainField, matchPlainField, st)
 	}
 	if strings.Contains(line, "://") {

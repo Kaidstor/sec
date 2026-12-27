@@ -154,3 +154,41 @@ func TestReadTailChunkBoundariesAndFilter(t *testing.T) {
 		t.Fatalf("ReadTail(100, 'app') потерял >16 KiB строку: len=%d first=%+v", len(allTail), allTail[0].Target)
 	}
 }
+
+func TestReadAllTailAcrossArchives(t *testing.T) {
+	tempStore(t)
+	t1 := time.Date(2026, 1, 1, 10, 0, 0, 0, time.Local)
+	t2 := time.Date(2026, 2, 1, 10, 0, 0, 0, time.Local)
+
+	if err := os.WriteFile(Path(), []byte(
+		`{"ts":"1","op":"get","target":"app/OLD1"}`+"\n"+
+			`{"ts":"2","op":"get","target":"other/X"}`+"\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rotate(Path(), t1)
+
+	if err := os.WriteFile(Path(), []byte(
+		`{"ts":"3","op":"get","target":"app/MID1"}`+"\n"+
+			`{"ts":"4","op":"get","target":"app/MID2"}`+"\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rotate(Path(), t2)
+
+	if err := os.WriteFile(Path(), []byte(
+		`{"ts":"5","op":"get","target":"other/Y"}`+"\n"+
+			`{"ts":"6","op":"get","target":"app/NEW1"}`+"\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got := ReadAllTail(3, "app")
+	if len(got) != 3 || got[0].TS != "3" || got[1].TS != "4" || got[2].TS != "6" {
+		t.Fatalf("ReadAllTail(3, 'app') = %+v, want ts [3, 4, 6]", got)
+	}
+	got2 := ReadAllTail(2, "app")
+	if len(got2) != 2 || got2[0].TS != "4" || got2[1].TS != "6" {
+		t.Fatalf("ReadAllTail(2, 'app') = %+v, want ts [4, 6]", got2)
+	}
+}

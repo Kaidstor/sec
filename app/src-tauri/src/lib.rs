@@ -14,6 +14,10 @@ mod worker;
 pub struct SecOutput {
     stdout: String,
     stderr: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gen: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unchanged: bool,
 }
 
 static SEC_BIN_CACHE: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -210,6 +214,8 @@ fn spawn_oneshot(
         exit_code: out.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        gen: 0,
+        unchanged: false,
     })
 }
 
@@ -217,15 +223,18 @@ fn run_sec_raw(
     worker: &worker::SecWorker,
     args: &[String],
     stdin: Option<&str>,
+    since_gen: Option<u64>,
 ) -> Result<worker::RawOutput, String> {
     let mut bin = sec_binary()?;
     if worker::is_worker_eligible(args, stdin.is_some()) {
-        match worker.try_run(&bin, args) {
+        match worker.try_run(&bin, args, stdin, since_gen) {
             worker::WorkerAttempt::Output(out) => return Ok(out),
             worker::WorkerAttempt::BinaryNotFound => {
                 invalidate_sec_binary();
                 bin = sec_binary()?;
-                if let worker::WorkerAttempt::Output(out) = worker.try_run(&bin, args) {
+                if let worker::WorkerAttempt::Output(out) =
+                    worker.try_run(&bin, args, stdin, since_gen)
+                {
                     return Ok(out);
                 }
             }
@@ -248,20 +257,23 @@ async fn run_sec(
     worker: tauri::State<'_, worker::SecWorker>,
     args: Vec<String>,
     stdin: Option<String>,
+    since_gen: Option<u64>,
 ) -> Result<SecOutput, String> {
     let worker = worker.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(target_os = "macos")]
         if let Some(action) = native_clipboard::clip_action(&args, stdin.is_some()) {
             return native_clipboard::run_clip(action, |cmd_args| {
-                run_sec_raw(&worker, cmd_args, None)
+                run_sec_raw(&worker, cmd_args, None, None)
             });
         }
-        let out = run_sec_raw(&worker, &args, stdin.as_deref())?;
+        let out = run_sec_raw(&worker, &args, stdin.as_deref(), since_gen)?;
         if out.exit_code == 0 {
             Ok(SecOutput {
                 stdout: out.stdout,
                 stderr: out.stderr,
+                gen: (out.gen != 0).then_some(out.gen),
+                unchanged: out.unchanged,
             })
         } else {
             Err(format_error(out.exit_code, &out.stdout, &out.stderr))
@@ -372,6 +384,14 @@ pub fn run() {
         .setup(|app| {
             #[cfg(target_os = "macos")]
             setup_tray(app)?;
+            // Прогреваем воркер (CLI + Keychain + каталог) в фоне параллельно
+            // с инициализацией WebView, чтобы первый ls --json отработал мгновенно.
+            let prewarm_worker = app.state::<worker::SecWorker>().inner().clone();
+            std::thread::spawn(move || {
+                if let Ok(bin) = sec_binary() {
+                    prewarm_worker.prewarm(&bin);
+                }
+            });
             // страховка: если фронтенд не показал окно (JS-ошибка, зависшая
             // загрузка), показать его самим, чтобы не осталось невидимым
             let handle = app.handle().clone();
