@@ -1,28 +1,89 @@
-import { useMemo, useState } from "react";
+import { Eye, EyeOff } from "lucide-react";
+import { ComponentProps, useMemo, useRef, useState } from "react";
 import { KEY_RE, PROJ_RE, KINDS, SecretEntry, dupeHint, keyArgs, runSec, runSecFull } from "../../lib/sec";
 import { useApp } from "../../store";
-import { Button, Dialog, Field, Input, Select } from "../ui";
+import { Button, Dialog, Field, Input, Select, cn } from "../ui";
 
-function ProjectInput({
-  value,
-  onChange,
-  projects,
-  autoFocus,
-}: {
-  value: string;
-  onChange: (v: string) => void;
-  projects: string[];
-  autoFocus?: boolean;
-}) {
+function SecretInput({ className, ...props }: Omit<ComponentProps<typeof Input>, "type">) {
+  const [visible, setVisible] = useState(false);
   return (
-    <>
-      <Input autoFocus={autoFocus} list="sec-projects" placeholder="проект (например whois или bot@prod)" value={value} onChange={(e) => onChange(e.target.value)} />
-      <datalist id="sec-projects">
-        {projects.map((p) => (
-          <option key={p} value={p} />
-        ))}
-      </datalist>
-    </>
+    <div className="relative">
+      <Input type={visible ? "text" : "password"} className={cn("pr-8", className)} {...props} />
+      <button
+        type="button"
+        tabIndex={-1}
+        title={visible ? "Скрыть значение" : "Показать значение"}
+        aria-label={visible ? "Скрыть значение" : "Показать значение"}
+        onClick={() => setVisible((v) => !v)}
+        className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-1 text-zinc-500 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
+      >
+        {visible ? <EyeOff size={13} /> : <Eye size={13} />}
+      </button>
+    </div>
+  );
+}
+
+function ProjectKeyFields({
+  project,
+  secretKey,
+  onProjectChange,
+  onKeyChange,
+  projects,
+  keyPlaceholder,
+  autoFocusProject,
+  autoFocusKey,
+}: {
+  project: string;
+  secretKey: string;
+  onProjectChange: (v: string) => void;
+  onKeyChange: (v: string) => void;
+  projects: string[];
+  keyPlaceholder: string;
+  autoFocusProject?: boolean;
+  autoFocusKey?: boolean;
+}) {
+  const keyRef = useRef<HTMLInputElement>(null);
+
+  const handleProjectChange = (raw: string) => {
+    const slash = raw.indexOf("/");
+    if (slash !== -1) {
+      onProjectChange(raw.slice(0, slash));
+      const rest = raw.slice(slash + 1);
+      if (rest) onKeyChange(rest);
+      keyRef.current?.focus();
+      return;
+    }
+    onProjectChange(raw);
+  };
+
+  return (
+    <div className="flex items-end gap-1.5">
+      <Field label="Проект" className="w-[44%] shrink-0">
+        <Input
+          autoFocus={autoFocusProject}
+          list="sec-projects"
+          placeholder="whois или bot@prod"
+          value={project}
+          onChange={(e) => handleProjectChange(e.target.value)}
+        />
+        <datalist id="sec-projects">
+          {projects.map((p) => (
+            <option key={p} value={p} />
+          ))}
+        </datalist>
+      </Field>
+      <span className="select-none pb-1.5 font-mono text-[13px] text-zinc-600">/</span>
+      <Field label="Ключ" className="min-w-0 flex-1">
+        <Input
+          ref={keyRef}
+          autoFocus={autoFocusKey}
+          placeholder={keyPlaceholder}
+          className="font-mono"
+          value={secretKey}
+          onChange={(e) => onKeyChange(e.target.value)}
+        />
+      </Field>
+    </div>
   );
 }
 
@@ -33,7 +94,6 @@ export function AddSecretDialog({ initialProject, initialKey }: { initialProject
   const [project, setProject] = useState(initialProject ?? "");
   const [key, setKey] = useState(initialKey ?? "");
   const [value, setValue] = useState("");
-  const [valueRepeat, setValueRepeat] = useState("");
   const [note, setNote] = useState("");
   const [kind, setKind] = useState("");
   const [busy, setBusy] = useState(false);
@@ -45,7 +105,6 @@ export function AddSecretDialog({ initialProject, initialKey }: { initialProject
     if (!PROJ_RE.test(proj)) return showToast("Имя проекта: a-z, 0-9, точка, дефис (профиль — через @)");
     if (!KEY_RE.test(k)) return showToast("Имя ключа как env-переменная: A-Z, 0-9, _");
     if (!value) return showToast("Пустое значение");
-    if (value !== valueRepeat) return showToast("Значения не совпали");
 
     const args = ["set", `${proj}/${k}`, "--stdin"];
     if (note.trim()) args.push("--note", note.trim());
@@ -68,19 +127,20 @@ export function AddSecretDialog({ initialProject, initialKey }: { initialProject
   };
 
   return (
-    <Dialog title="Добавить секрет" onClose={close}>
+    <Dialog title="Добавить секрет" onClose={close} className="w-[480px]">
       <div className="flex flex-col gap-3">
-        <Field label="Проект">
-          <ProjectInput autoFocus={!initialProject} value={project} onChange={setProject} projects={projects} />
-        </Field>
-        <Field label="Ключ">
-          <Input autoFocus={!!initialProject && !initialKey} placeholder="API_TOKEN" className="font-mono" value={key} onChange={(e) => setKey(e.target.value)} />
-        </Field>
+        <ProjectKeyFields
+          project={project}
+          secretKey={key}
+          onProjectChange={setProject}
+          onKeyChange={setKey}
+          projects={projects}
+          keyPlaceholder="API_TOKEN"
+          autoFocusProject={!initialProject}
+          autoFocusKey={!!initialProject && !initialKey}
+        />
         <Field label="Значение">
-          <Input autoFocus={!!initialKey} type="password" placeholder="секрет" value={value} onChange={(e) => setValue(e.target.value)} />
-        </Field>
-        <Field label="Повтори значение">
-          <Input type="password" placeholder="ещё раз" value={valueRepeat} onChange={(e) => setValueRepeat(e.target.value)} />
+          <SecretInput autoFocus={!!initialKey} placeholder="секрет" value={value} onChange={(e) => setValue(e.target.value)} />
         </Field>
         <div className="flex gap-3">
           <Field label="Тип" className="w-32">
@@ -151,14 +211,18 @@ export function GenerateSecretDialog({ initialProject }: { initialProject?: stri
   };
 
   return (
-    <Dialog title="Сгенерировать секрет" onClose={close}>
+    <Dialog title="Сгенерировать секрет" onClose={close} className="w-[480px]">
       <div className="flex flex-col gap-3">
-        <Field label="Проект">
-          <ProjectInput value={project} onChange={setProject} projects={projects} />
-        </Field>
-        <Field label="Ключ">
-          <Input autoFocus={!!initialProject} placeholder="DB_PASSWORD" className="font-mono" value={key} onChange={(e) => setKey(e.target.value)} />
-        </Field>
+        <ProjectKeyFields
+          project={project}
+          secretKey={key}
+          onProjectChange={setProject}
+          onKeyChange={setKey}
+          projects={projects}
+          keyPlaceholder="DB_PASSWORD"
+          autoFocusProject={!initialProject}
+          autoFocusKey={!!initialProject}
+        />
         <div className="flex items-end gap-3">
           <Field label="Длина" className="w-24">
             <Input value={length} onChange={(e) => setLength(e.target.value)} />
@@ -191,7 +255,6 @@ export function EditSecretDialog({ project, entry }: { project: string; entry: S
   const currentNote = entry.meta?.note ?? "";
   const currentKind = entry.meta?.kind ?? "";
   const [value, setValue] = useState("");
-  const [valueRepeat, setValueRepeat] = useState("");
   const [note, setNote] = useState(currentNote);
   const [kind, setKind] = useState(currentKind);
   const [busy, setBusy] = useState(false);
@@ -201,7 +264,6 @@ export function EditSecretDialog({ project, entry }: { project: string; entry: S
     const noteChanged = note.trim() !== currentNote;
     const kindChanged = kind !== currentKind;
     if (!value && !noteChanged && !kindChanged) return showToast("Нечего менять", "info");
-    if (value && value !== valueRepeat) return showToast("Значения не совпали");
 
     setBusy(true);
     try {
@@ -233,10 +295,7 @@ export function EditSecretDialog({ project, entry }: { project: string; entry: S
           {entry.enc === "b64" ? `файл, ${entry.chars} байт` : `${entry.chars} симв.`} · {entry.fingerprint}
         </div>
         <Field label="Новое значение">
-          <Input type="password" placeholder="пусто — оставить текущее" value={value} onChange={(e) => setValue(e.target.value)} />
-        </Field>
-        <Field label="Повтори значение">
-          <Input type="password" placeholder="ещё раз (если меняешь)" value={valueRepeat} onChange={(e) => setValueRepeat(e.target.value)} />
+          <SecretInput placeholder="пусто — оставить текущее" value={value} onChange={(e) => setValue(e.target.value)} />
         </Field>
         <div className="flex gap-3">
           <Field label="Тип" className="w-32">

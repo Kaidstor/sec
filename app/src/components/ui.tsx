@@ -173,11 +173,13 @@ export function Dialog({
   onClose,
   children,
   wide,
+  className,
 }: {
   title: string;
   onClose: () => void;
   children: ReactNode;
   wide?: boolean;
+  className?: string;
 }) {
   return (
     <Overlay onClose={onClose} closeOnEsc className="items-center bg-black/60">
@@ -185,6 +187,7 @@ export function Dialog({
         className={cn(
           "max-h-[80vh] overflow-y-auto rounded-lg border border-zinc-700 bg-zinc-900 p-4 shadow-2xl",
           wide ? "w-[560px]" : "w-[420px]",
+          className,
         )}
       >
         <div className="mb-3 text-[13px] font-semibold text-zinc-100">{title}</div>
