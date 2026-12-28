@@ -339,7 +339,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     TrayIconBuilder::with_id("main")
         // template-иконка обязана быть чёрной с альфой: цвет задаёт сама
         // macOS под тему; цветная картинка станет сплошным силуэтом
-        .icon(tauri::include_image!("icons/tray.png"))
+        .icon(include!(concat!(env!("OUT_DIR"), "/tray.rs")))
         .icon_as_template(true)
         .menu(&menu)
         // ЛКМ открывает окно только пока меню на ЛКМ выключено: с
@@ -430,7 +430,7 @@ pub fn run() {
                 let _ = (window, api);
             }
         })
-        .build(tauri::generate_context!())
+        .build(tauri::tauri_build_context!())
         .expect("error while running tauri application")
         .run(|app, event| match event {
             tauri::RunEvent::Exit => app.state::<worker::SecWorker>().shutdown(),
