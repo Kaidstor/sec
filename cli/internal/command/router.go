@@ -326,6 +326,7 @@ Credential Manager (fallback: env SEC_KEY / файл).
   sec import [proj] --from-infisical   импортировать из Infisical (их CLI)
   sec push [proj] --to-infisical       отправить ключи проекта в Infisical
   sec check [proj] [--file .sec]       проверить, что заведены ключи из манифеста
+  sec check --integrity                проверить целостность стора без раскрытия значений
   sec share <proj>/<KEY> [--ttl 24h]   одноразовая ссылка на секрет: шифруется локально,
                                        ключ — в URL-фрагменте, сервер видит только шифротекст
   sec share <proj> --all|--only A,B    пак: все/выбранные ключи проекта одной ссылкой
@@ -340,7 +341,10 @@ Credential Manager (fallback: env SEC_KEY / файл).
   sec stale [proj] [--older-than 90d]  какие секреты пора ротировать
   sec doctor                           здоровье хранилища (права, дубли, ротация)
   sec backup --file <f>                весь стор одним файлом под passphrase
+  sec backup verify <f>                изолированная проверка восстановления бэкапа (без трогания стора)
+  sec backup status                    сводка последнего бэкапа и последней успешной проверки восстановления
   sec restore --file <f> [--replace]   восстановить (умолч. merge, старое в истории)
+  sec fixture --store <f> [...]        создать новое синтетическое тестовое хранилище (только изолированно)
   sec sync --file <blob>               синхронизация через общий passphrase-блоб
   sec rekey                            ротация мастер-ключа с перешифровкой стора
   sec migrate [--to-v2]                перевести стор SECSTOR2 в SQLite (--to-v2 — обратно)
@@ -492,7 +496,7 @@ func recordUsage(args []string) {
 	if c, ok := commandAliases[cmd]; ok {
 		cmd = c
 	}
-	if !knownCommands[cmd] { // неизвестное или скрытое (__complete) не считаем
+	if cmd == "fixture" || !knownCommands[cmd] { // неизвестное, fixture или скрытое (__complete) не считаем
 		return
 	}
 	stats.Record(cmd, usedFlags(cmd, args[1:]), time.Now())
@@ -559,8 +563,10 @@ func Run(args []string) int {
 	startOutput(cmd, asJSON)
 	recordUsage(args)
 	// самолечение агентского скилла до switch: `sec run` замещает процесс
-	// (syscall.Exec) и в пост-хук не вернулся бы
-	syncSkillsStale(args[0])
+	// (syscall.Exec) и в пост-хук не вернулся бы; для fixture не трогаем окружение
+	if args[0] != "fixture" {
+		syncSkillsStale(args[0])
+	}
 	code := dispatch(args)
 	store.CloseAll()
 	return finish(code)
@@ -596,6 +602,8 @@ func dispatch(args []string) int {
 		return backupCommand(args[1:])
 	case "restore":
 		return restoreCommand(args[1:])
+	case "fixture":
+		return fixtureCommand(args[1:])
 	case "history":
 		return historyCommand(args[1:])
 	case "undo":

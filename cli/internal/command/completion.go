@@ -22,7 +22,7 @@ var completionSubcommands = []string{
 	"set", "capture", "gen", "get", "verify", "history", "undo", "redo", "forget",
 	"meta", "otp", "ls", "find", "diff", "mv", "cp", "link", "unlink", "extend",
 	"rm", "run", "export", "deploy", "import", "push", "check", "scan", "redact",
-	"render", "share", "stale", "doctor", "backup", "restore", "sync", "rekey",
+	"render", "share", "stale", "doctor", "backup", "restore", "fixture", "sync", "rekey",
 	"migrate", "log", "info", "stats", "skills", "completion", "version", "help",
 }
 
@@ -81,13 +81,14 @@ var completionFlags = map[string][]string{
 	"deploy":  {"--to", "--only", "--after", "--sudo", "--replace", "--no-backup", "--dry-run", "--yes"},
 	"import":  {"--file", "--from-json", "--clipboard", "--from-infisical", "--infisical-env", "--path", "--projectId", "--token"},
 	"push":    {"--to-infisical", "--infisical-env", "--path", "--only"},
-	"check":   {"--file", "--all-profiles"},
+	"check":   {"--file", "--all-profiles", "--integrity"},
 	"scan":    {"--staged", "--min", "--history", "--include-config"},
 	"redact":  {"--min", "--history", "--include-config", "--mask", "--file", "--store-only", "--strict"},
 	"render":  {"--file", "--proj"},
 	"share":   {"--ttl", "--multi", "--file", "--no-clip"},
 	"backup":  {"--file"},
 	"restore": {"--file", "--replace"},
+	"fixture": {"--store", "--projects", "--entries", "--files", "--file-bytes", "--history", "--no-links", "--seed"},
 	"sync":    {"--file"},
 	"log":     {"-n", "--all"},
 	"stats":   {"--days", "--all"},
@@ -180,6 +181,9 @@ func completeCandidates(st *store.Store, args []string) []string {
 	// поэтому share не входит в refCommandSet
 	if sub == "share" && len(prior) == 1 {
 		return matchPrefix(append([]string{"setup", "ls", "revoke"}, refCandidates(st, cur)...), cur)
+	}
+	if sub == "backup" && len(prior) == 1 {
+		return matchPrefix([]string{"verify", "status"}, cur)
 	}
 
 	switch {

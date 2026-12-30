@@ -135,9 +135,15 @@ sec scan --staged
   `sec share setup --shortener k4tr` — the shortener gets the address without
   the key fragment, and its link expires with the share link. How it works inside —
   [`docs/share.md`](docs/share.md) (in Russian).
-- **Migration and sync** — `backup` / `restore` / `sync` (a portable
-  passphrase-protected blob), `rekey` (master key rotation), a bridge to
-  **Infisical**.
+- **Migration, backup safety, and sync** — `backup` / `restore` / `sync` (a
+  portable passphrase-protected blob), `check --integrity` (non-disclosing
+  store and file-secret integrity report), `backup verify <file>` (isolated
+  restore verification in a temporary directory without touching the active
+  vault), `backup status` (latest backup and last verified restore summary),
+  `fixture --store <path>` (reproducible isolated synthetic test vaults with
+  strict no-clobber and isolation guards — see
+  [`docs/vault-safety.md`](docs/vault-safety.md)), `rekey` (master key
+  rotation), and a bridge to **Infisical**.
 - **What you actually use** — `sec stats`: a local counter of command and
   flag invocations by day, and most importantly a list of what exists but
   has never been used. Names of commands and flags only, no values, fully
