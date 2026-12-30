@@ -93,20 +93,15 @@ func (v Value) sum(key []byte) []byte {
 
 // EqualValue reports whether v and w hold the same secret value, comparing
 // catalog HMAC digests without decrypting SQLite payloads when unloaded.
-func (v Value) EqualValue(w Value, key []byte) bool {
-	if v.loaded && w.loaded {
-		return v.text == w.text
-	}
-	if len(key) == 0 {
-		return v.equal(w)
-	}
-	return hmac.Equal(v.sum(key), w.sum(key))
-}
+func (v Value) EqualValue(w Value) bool { return v.equal(w) }
 
 // equal — совпадают ли значения, по возможности без расшифровки.
 func (v Value) equal(w Value) bool {
 	if v.loaded && w.loaded {
 		return v.text == w.text
+	}
+	if v.src != nil && w.src != nil && !bytes.Equal(v.src.key, w.src.key) {
+		return false
 	}
 	key := v.srcKey()
 	if key == nil {

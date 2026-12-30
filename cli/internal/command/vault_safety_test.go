@@ -556,6 +556,79 @@ func TestDoctorVerifyPayloadsDetectsCorruptionWithoutLeaks(t *testing.T) {
 	}
 }
 
+func TestBackupVerifyFlagFailureReportsAnomaliesWithoutLeaks(t *testing.T) {
+	dir := isolatedCLIEnv(t)
+	const (
+		pass   = "synthetic-verify-fail-pass-12345"
+		canary = "CANARY-BROKEN-LINK-STORE-SECRET-777"
+	)
+	t.Setenv("SEC_PASSPHRASE", pass)
+
+	if r := secProc(t, canary, "set", "app/KEEP"); r.code != 0 {
+		t.Fatalf("set KEEP: %+v", r)
+	}
+	if r := secProc(t, "temp-target-val", "set", "app/TARGET"); r.code != 0 {
+		t.Fatalf("set TARGET: %+v", r)
+	}
+	if r := secProc(t, "", "link", "app/BROKEN", "app/TARGET"); r.code != 0 {
+		t.Fatalf("link: %+v", r)
+	}
+	// Remove target so app/BROKEN becomes a dangling link; backup succeeds, isolated verify must fail.
+	if r := secProc(t, "", "rm", "app/TARGET"); r.code != 0 {
+		t.Fatalf("rm TARGET: %+v", r)
+	}
+
+	bakPath := filepath.Join(dir, "broken-link-backup.enc")
+	r := secProc(t, "", "backup", "--file", bakPath, "--verify", "--json")
+	if r.code != 1 {
+		t.Fatalf("backup --verify с битой ссылкой обязан вернуть код 1: %+v", r)
+	}
+	assertNoLeaks(t, r.stdout+r.stderr, canary, pass)
+
+	var env struct {
+		Exit    int            `json:"exit"`
+		Data    map[string]any `json:"data"`
+		Warning []string       `json:"warning"`
+		Error   any            `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(r.stdout), &env); err != nil {
+		t.Fatalf("json parse: %v (%s)", err, r.stdout)
+	}
+	if env.Exit != 1 || env.Error != nil {
+		t.Fatalf("ожидались exit=1 и error=null: %+v", env)
+	}
+	if env.Data["verified"] != false {
+		t.Fatalf("ожидалось data.verified=false: %v", env.Data)
+	}
+	ver := env.Data["verification"].(map[string]any)
+	if ver["ok"] != false {
+		t.Fatalf("ожидалось verification.ok=false: %v", ver)
+	}
+	integ := ver["integrity"].(map[string]any)
+	anomalies, ok := integ["anomalies"].([]any)
+	if !ok || len(anomalies) == 0 {
+		t.Fatalf("ожидался непустой список data.verification.integrity.anomalies: %v", integ)
+	}
+
+	r = secProc(t, "", "backup", "status", "--json")
+	if r.code != 0 {
+		t.Fatalf("backup status: %+v", r)
+	}
+	stData := decodeEnvelope(t, r.stdout)["data"].(map[string]any)
+	if stData["lastBackup"] == nil {
+		t.Fatalf("ожидался сохранённый lastBackup: %v", stData)
+	}
+	lastV := stData["lastVerify"].(map[string]any)
+	if lastV["ok"] != false || stData["latestBackupVerified"] != false {
+		t.Fatalf("ожидались lastVerify.ok=false и latestBackupVerified=false: %v", stData)
+	}
+	statusBytes, err := os.ReadFile(filepath.Join(dir, "backup-status.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNoLeaks(t, string(statusBytes), canary, pass)
+}
+
 func assertNoLeaks(t *testing.T, text string, forbidden ...string) {
 	t.Helper()
 	for _, s := range forbidden {

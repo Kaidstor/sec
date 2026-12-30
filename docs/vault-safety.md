@@ -125,7 +125,10 @@ How isolated verification works:
 6. Deletes the temporary directory and confirms cleanup (`isolatedTempCleaned: true`).
 7. For `backup verify` and `backup --verify`, updates non-sensitive verification status in `backup-status.json` next to `store.Path()`.
 
-Exit `0` on pass, `1` on decryption failure, tampering, count mismatch, or integrity anomalies — without ever printing secret values or passphrases.
+Exit codes (without ever printing secret values or passphrases):
+
+- `backup verify` / `backup --verify`: `0` on pass, `1` on verification failure (tampering, wrong passphrase, count/model mismatch, or integrity anomalies).
+- `restore --dry-run`: `0` on pass, `2` (`auth`/`io`) on wrong passphrase, tampered ciphertext, or malformed portable JSON, and `1` when post-parse isolated verification fails (`ok: false`).
 
 ## 4. Backup & last-verified-restore status (`sec backup status`)
 

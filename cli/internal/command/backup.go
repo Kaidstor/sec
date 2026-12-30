@@ -115,7 +115,7 @@ func backupCommand(args []string) int {
 	if verify {
 		written, rerr := os.ReadFile(file)
 		if rerr != nil {
-			return fail(1, kindIO, "бэкап записан в %s, но не удалось прочитать его для проверки: %v", file, rerr)
+			return fail(2, kindIO, "бэкап записан в %s, но не удалось прочитать его для проверки: %v", file, rerr)
 		}
 		v := verifyBackupIsolated(absFile, written, pass, time.Now().UTC())
 		vres = &v
@@ -125,10 +125,6 @@ func backupCommand(args []string) int {
 			outcome = "fail"
 		}
 		audit.Record("backup-verify", "*", fmt.Sprintf("%s (%s)", file, outcome))
-		if !v.OK {
-			printBackupVerifyResult(v)
-			return fail(1, kindStore, "бэкап записан в %s, но не прошёл проверку восстановления: %s", file, v.Error)
-		}
 	}
 
 	fmt.Fprintf(stdout, "бэкап записан: %s (%d проектов, %d ключей)\n", file, len(st.Projects), total)
@@ -137,7 +133,9 @@ func backupCommand(args []string) int {
 	} else {
 		fmt.Fprintln(stdout, "проверка на изолированной копии: sec backup verify "+file)
 	}
-	fmt.Fprintln(stdout, "восстановление на другой машине: sec restore --file "+file)
+	if vres == nil || vres.OK {
+		fmt.Fprintln(stdout, "восстановление на другой машине: sec restore --file "+file)
+	}
 	payload := map[string]any{
 		"file":      file,
 		"projects":  len(st.Projects),
@@ -150,6 +148,10 @@ func backupCommand(args []string) int {
 		payload["verification"] = vres
 	}
 	emit(payload)
+	if vres != nil && !vres.OK {
+		warnf("бэкап записан в %s, но не прошёл проверку восстановления: %s", file, vres.Error)
+		return 1
+	}
 	return 0
 }
 
@@ -564,20 +566,20 @@ func restoreDryRun(file string, data []byte, bak *store.Store, replace bool) int
 	var plan *restorePlan
 	if _, statErr := os.Stat(store.Path()); errors.Is(statErr, os.ErrNotExist) {
 		curState = "absent"
-		p := buildRestorePlan(nil, bak, nil, replace)
+		p := buildRestorePlan(nil, bak, replace)
 		plan = &p
 	} else if statErr != nil {
 		curState = "unavailable"
 		warnf("текущее хранилище недоступно (%v) — показана только изолированная проверка бэкапа", statErr)
 	} else {
-		cur, mkey, _, oerr := store.Open(false)
+		cur, _, _, oerr := store.Open(false)
 		if oerr != nil {
 			curState = "unavailable"
 			warnf("текущее хранилище недоступно (%v) — показана только изолированная проверка бэкапа", oerr)
 		} else {
 			defer cur.Close()
 			curState = "present"
-			p := buildRestorePlan(cur, bak, mkey, replace)
+			p := buildRestorePlan(cur, bak, replace)
 			plan = &p
 		}
 	}
@@ -600,7 +602,7 @@ func restoreDryRun(file string, data []byte, bak *store.Store, replace bool) int
 	return 0
 }
 
-func buildRestorePlan(cur, bak *store.Store, mkey []byte, replace bool) restorePlan {
+func buildRestorePlan(cur, bak *store.Store, replace bool) restorePlan {
 	plan := restorePlan{
 		Added:   []string{},
 		Updated: []string{},
@@ -632,7 +634,7 @@ func buildRestorePlan(cur, bak *store.Store, mkey []byte, replace bool) restoreP
 				}
 				continue
 			}
-			if c.Val.EqualValue(s.Val, mkey) && c.Enc == s.Enc {
+			if c.Val.EqualValue(s.Val) && c.Enc == s.Enc {
 				plan.Unchanged++
 				continue
 			}
