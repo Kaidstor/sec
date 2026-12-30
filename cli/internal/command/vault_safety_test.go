@@ -213,6 +213,349 @@ func TestVaultSafetyEndToEnd(t *testing.T) {
 	}
 }
 
+func isolatedCLIEnv(t *testing.T) string {
+	t.Helper()
+	dir := cliEnv(t)
+	t.Setenv("SEC_NO_AGENT", "1")
+	return dir
+}
+
+func sliceStrings(t *testing.T, v any) []string {
+	t.Helper()
+	raw, ok := v.([]any)
+	if !ok {
+		t.Fatalf("ожидался []any, получено %T (%v)", v, v)
+	}
+	out := make([]string, len(raw))
+	for i, it := range raw {
+		out[i] = it.(string)
+	}
+	return out
+}
+
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestRestoreDryRunPlanIsolationAndErrors(t *testing.T) {
+	dir := isolatedCLIEnv(t)
+	const (
+		pass          = "synthetic-dry-run-passphrase-99"
+		canarySame    = "CANARY-SAME-VALUE-0001"
+		canaryOld     = "CANARY-CURRENT-OLD-0002"
+		canaryNew     = "CANARY-BACKUP-NEW-0003"
+		canaryAdded   = "CANARY-BACKUP-ADDED-0004"
+		canaryParent  = "CANARY-PARENT-LINK-0005"
+		canaryOwnLink = "CANARY-CURRENT-OWN-0006"
+		canaryLocal   = "CANARY-LOCAL-ONLY-0007"
+	)
+	allCanaries := []string{pass, canarySame, canaryOld, canaryNew, canaryAdded, canaryParent, canaryOwnLink, canaryLocal}
+	t.Setenv("SEC_PASSPHRASE", pass)
+
+	// 1. Build source store and create verified backup with `sec backup --file ... --verify`.
+	srcDir := filepath.Join(dir, "src")
+	if err := os.MkdirAll(srcDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SEC_STORE", filepath.Join(srcDir, "store.enc"))
+	for _, tc := range [][2]string{
+		{"app/UNCHANGED", canarySame},
+		{"app/UPDATED", canaryNew},
+		{"app/ADDED", canaryAdded},
+		{"shared/PARENT", canaryParent},
+	} {
+		if r := secProc(t, tc[1], "set", tc[0]); r.code != 0 {
+			t.Fatalf("set %s: %+v", tc[0], r)
+		}
+	}
+	if r := secProc(t, "", "link", "app/LINK_CONFLICT", "shared/PARENT"); r.code != 0 {
+		t.Fatalf("link: %+v", r)
+	}
+
+	bakPath := filepath.Join(dir, "verified-backup.enc")
+	r := secProc(t, "", "backup", "--file", bakPath, "--verify", "--json")
+	if r.code != 0 {
+		t.Fatalf("backup --verify: %+v", r)
+	}
+	assertNoLeaks(t, r.stdout+r.stderr, allCanaries...)
+	bdata := decodeEnvelope(t, r.stdout)["data"].(map[string]any)
+	if bdata["verified"] != true {
+		t.Fatalf("ожидалось verified=true: %v", bdata)
+	}
+	bver := bdata["verification"].(map[string]any)
+	if bver["ok"] != true || bver["countsMatch"] != true || bver["modelMatch"] != true || bver["isolatedTempCleaned"] != true {
+		t.Fatalf("неожиданный блок verification: %v", bver)
+	}
+
+	// Verify backup status recorded both backup and verify.
+	r = secProc(t, "", "backup", "status", "--json")
+	if r.code != 0 {
+		t.Fatalf("backup status: %+v", r)
+	}
+	stData := decodeEnvelope(t, r.stdout)["data"].(map[string]any)
+	if stData["latestBackupVerified"] != true {
+		t.Fatalf("backup --verify обязан обновить lastVerify / latestBackupVerified: %v", stData)
+	}
+	if lastV, ok := stData["lastVerify"].(map[string]any); !ok || lastV["ok"] != true {
+		t.Fatalf("ожидался lastVerify.ok=true: %v", stData)
+	}
+
+	// 2. Build active target store with conflicting/local/unchanged keys.
+	curDir := filepath.Join(dir, "cur")
+	if err := os.MkdirAll(curDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	curStore := filepath.Join(curDir, "store.enc")
+	t.Setenv("SEC_STORE", curStore)
+	for _, tc := range [][2]string{
+		{"app/UNCHANGED", canarySame},
+		{"app/UPDATED", canaryOld},
+		{"app/LOCAL_ONLY", canaryLocal},
+		{"shared/PARENT", canaryParent},
+		{"app/LINK_CONFLICT", canaryOwnLink},
+	} {
+		if r := secProc(t, tc[1], "set", tc[0]); r.code != 0 {
+			t.Fatalf("cur set %s: %+v", tc[0], r)
+		}
+	}
+
+	beforeBytes, err := os.ReadFile(curStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditPath := filepath.Join(curDir, "audit.jsonl")
+	beforeAudit, _ := os.ReadFile(auditPath)
+
+	// 3. Dry-run merge (--json and --human).
+	r = secProc(t, "", "restore", "--file", bakPath, "--dry-run", "--json")
+	if r.code != 0 {
+		t.Fatalf("restore --dry-run merge json: %+v", r)
+	}
+	assertNoLeaks(t, r.stdout+r.stderr, allCanaries...)
+	md := decodeEnvelope(t, r.stdout)["data"].(map[string]any)
+	if md["dryRun"] != true || md["mode"] != "merge" || md["ok"] != true || md["currentStore"] != "present" {
+		t.Fatalf("неожиданная шапка merge dry-run: %v", md)
+	}
+	mplan := md["plan"].(map[string]any)
+	if !equalStringSlices(sliceStrings(t, mplan["added"]), []string{"app/ADDED"}) ||
+		!equalStringSlices(sliceStrings(t, mplan["updated"]), []string{"app/UPDATED"}) ||
+		!equalStringSlices(sliceStrings(t, mplan["skipped"]), []string{"app/LINK_CONFLICT"}) ||
+		!equalStringSlices(sliceStrings(t, mplan["removed"]), []string{}) ||
+		mplan["unchanged"] != float64(2) {
+		t.Fatalf("неверный план merge dry-run: %v", mplan)
+	}
+
+	rh := secProc(t, "", "restore", "--file", bakPath, "--dry-run", "--human")
+	if rh.code != 0 {
+		t.Fatalf("restore --dry-run merge human: %+v", rh)
+	}
+	assertNoLeaks(t, rh.stdout+rh.stderr, allCanaries...)
+	if !strings.Contains(rh.stdout, "app/ADDED") || !strings.Contains(rh.stdout, "app/UPDATED") || !strings.Contains(rh.stdout, "app/LINK_CONFLICT") {
+		t.Fatalf("human-вывод merge dry-run не содержит ожидаемых ключей:\n%s", rh.stdout)
+	}
+
+	// 4. Dry-run --replace (--json and --human).
+	r = secProc(t, "", "restore", "--file", bakPath, "--dry-run", "--replace", "--json")
+	if r.code != 0 {
+		t.Fatalf("restore --dry-run replace json: %+v", r)
+	}
+	assertNoLeaks(t, r.stdout+r.stderr, allCanaries...)
+	rd := decodeEnvelope(t, r.stdout)["data"].(map[string]any)
+	if rd["mode"] != "replace" || rd["ok"] != true || rd["currentStore"] != "present" {
+		t.Fatalf("неожиданная шапка replace dry-run: %v", rd)
+	}
+	rplan := rd["plan"].(map[string]any)
+	if !equalStringSlices(sliceStrings(t, rplan["added"]), []string{"app/ADDED"}) ||
+		!equalStringSlices(sliceStrings(t, rplan["updated"]), []string{"app/LINK_CONFLICT", "app/UPDATED"}) ||
+		!equalStringSlices(sliceStrings(t, rplan["removed"]), []string{"app/LOCAL_ONLY"}) ||
+		!equalStringSlices(sliceStrings(t, rplan["skipped"]), []string{}) ||
+		rplan["unchanged"] != float64(2) {
+		t.Fatalf("неверный план replace dry-run: %v", rplan)
+	}
+
+	rh = secProc(t, "", "restore", "--file", bakPath, "--dry-run", "--replace", "--human")
+	if rh.code != 0 {
+		t.Fatalf("restore --dry-run replace human: %+v", rh)
+	}
+	assertNoLeaks(t, rh.stdout+rh.stderr, allCanaries...)
+	if !strings.Contains(rh.stdout, "app/LOCAL_ONLY") {
+		t.Fatalf("human-вывод replace dry-run не показывает удаляемый ключ:\n%s", rh.stdout)
+	}
+
+	// Active store bytes and audit.jsonl must be completely unchanged.
+	afterBytes, err := os.ReadFile(curStore)
+	if err != nil || !bytes.Equal(beforeBytes, afterBytes) {
+		t.Fatal("рабочий стор изменился после restore --dry-run")
+	}
+	afterAudit, _ := os.ReadFile(auditPath)
+	if !bytes.Equal(beforeAudit, afterAudit) {
+		t.Fatal("audit.jsonl изменился после restore --dry-run")
+	}
+
+	// 5. Clean machine (non-existent SEC_STORE, no SEC_KEY) -> exit 0, currentStore="absent".
+	cleanDir := filepath.Join(dir, "clean-machine")
+	cleanStore := filepath.Join(cleanDir, "store.enc")
+	t.Setenv("SEC_STORE", cleanStore)
+	t.Setenv("SEC_KEY", "")
+	r = secProc(t, "", "restore", "--file", bakPath, "--dry-run", "--json")
+	if r.code != 0 {
+		t.Fatalf("restore --dry-run на чистой машине должен возвращать 0: %+v", r)
+	}
+	assertNoLeaks(t, r.stdout+r.stderr, allCanaries...)
+	cd := decodeEnvelope(t, r.stdout)["data"].(map[string]any)
+	if cd["currentStore"] != "absent" || cd["ok"] != true {
+		t.Fatalf("ожидалось currentStore=absent и ok=true: %v", cd)
+	}
+	if _, err := os.Stat(cleanStore); !os.IsNotExist(err) {
+		t.Fatal("restore --dry-run не должен создавать отсутствующий SEC_STORE")
+	}
+
+	// 6. Unavailable current store (unreadable/corrupt existing file) -> exit 0 with warning.
+	badCur := filepath.Join(dir, "unreadable-cur", "store.enc")
+	if err := os.MkdirAll(filepath.Dir(badCur), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(badCur, []byte("not-a-valid-store"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SEC_STORE", badCur)
+	t.Setenv("SEC_KEY", strings.Repeat("cd", 32))
+	r = secProc(t, "", "restore", "--file", bakPath, "--dry-run", "--json")
+	if r.code != 0 {
+		t.Fatalf("restore --dry-run при недоступном текущем сторе должен возвращать 0: %+v", r)
+	}
+	unavailEnv := decodeEnvelope(t, r.stdout)
+	ud := unavailEnv["data"].(map[string]any)
+	if ud["currentStore"] != "unavailable" || ud["ok"] != true {
+		t.Fatalf("ожидалось currentStore=unavailable и ok=true: %v", ud)
+	}
+	if w, ok := unavailEnv["warning"].([]any); !ok || len(w) == 0 {
+		t.Fatalf("ожидалось предупреждение при недоступном текущем сторе: %v", unavailEnv)
+	}
+
+	// 7. Wrong passphrase and corrupted backup -> exit 2, error.kind="auth".
+	t.Setenv("SEC_STORE", curStore)
+	t.Setenv("SEC_PASSPHRASE", "wrong-passphrase-12345")
+	r = secProc(t, "", "restore", "--file", bakPath, "--dry-run", "--json")
+	if r.code != 2 {
+		t.Fatalf("неверная passphrase должна вернуть код 2: %+v", r)
+	}
+	assertNoLeaks(t, r.stdout+r.stderr, allCanaries...)
+	var errEnv struct {
+		Error *struct {
+			Kind string `json:"kind"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(r.stdout), &errEnv); err != nil || errEnv.Error == nil || errEnv.Error.Kind != "auth" {
+		t.Fatalf("ожидалась ошибка kind=auth при неверной passphrase: %s", r.stdout)
+	}
+
+	t.Setenv("SEC_PASSPHRASE", pass)
+	corruptBak := filepath.Join(dir, "corrupt-backup.enc")
+	raw, err := os.ReadFile(bakPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[len(raw)-1] ^= 0xff
+	if err := os.WriteFile(corruptBak, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r = secProc(t, "", "restore", "--file", corruptBak, "--dry-run", "--json")
+	if r.code != 2 {
+		t.Fatalf("битый бэкап должен вернуть код 2: %+v", r)
+	}
+	errEnv.Error = nil
+	if err := json.Unmarshal([]byte(r.stdout), &errEnv); err != nil || errEnv.Error == nil || errEnv.Error.Kind != "auth" {
+		t.Fatalf("ожидалась ошибка kind=auth на битом файле: %s", r.stdout)
+	}
+}
+
+func TestDoctorVerifyPayloadsDetectsCorruptionWithoutLeaks(t *testing.T) {
+	dir := isolatedCLIEnv(t)
+	storePath := filepath.Join(dir, "doctor-vault.enc")
+	t.Setenv("SEC_STORE", storePath)
+
+	r := secProc(t, "", "fixture", "--store", storePath, "--projects", "2", "--entries", "4", "--files", "2", "--history", "1", "--seed", "11", "--json")
+	if r.code != 0 {
+		t.Fatalf("fixture: %+v", r)
+	}
+	const canary = "DOCTOR-PAYLOAD-CANARY-SECRET-VALUE-999"
+	if r := secProc(t, canary, "set", "synth-app-01/CANARY"); r.code != 0 {
+		t.Fatalf("set canary: %+v", r)
+	}
+
+	// Healthy store: `sec doctor --verify-payloads` exits 0 with integrity.ok=true.
+	r = secProc(t, "", "doctor", "--verify-payloads", "--json")
+	if r.code != 0 {
+		t.Fatalf("doctor --verify-payloads на здоровом сторе: %+v", r)
+	}
+	assertNoLeaks(t, r.stdout+r.stderr, canary)
+	okData := decodeEnvelope(t, r.stdout)["data"].(map[string]any)
+	if okData["problems"] != float64(0) {
+		t.Fatalf("ожидалось 0 проблем: %v", okData)
+	}
+	okInt, ok := okData["integrity"].(map[string]any)
+	if !ok || okInt["ok"] != true {
+		t.Fatalf("ожидался integrity.ok=true: %v", okData)
+	}
+
+	// Corrupt one payload in SQLite by flipping its last ciphertext byte.
+	db, err := sql.Open("sqlite", "file:"+storePath+"?mode=rw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pid string
+	var blob []byte
+	if err := db.QueryRow("SELECT id, blob FROM sec_payload WHERE length(blob) = ?", 24+16+len(canary)).Scan(&pid, &blob); err != nil {
+		db.Close()
+		t.Fatalf("поиск payload канарейки: %v", err)
+	}
+	blob[len(blob)-1] ^= 0xff
+	if _, err := db.Exec("UPDATE sec_payload SET blob = ? WHERE id = ?", blob, pid); err != nil {
+		db.Close()
+		t.Fatalf("повреждение payload: %v", err)
+	}
+	db.Close()
+
+	// Without --verify-payloads, fast catalog-only `sec doctor` does not decrypt payloads.
+	r = secProc(t, "", "doctor", "--json")
+	if r.code != 0 {
+		t.Fatalf("обычный doctor без --verify-payloads не должен расшифровывать payload: %+v", r)
+	}
+	fastData := decodeEnvelope(t, r.stdout)["data"].(map[string]any)
+	if _, hasInt := fastData["integrity"]; hasInt {
+		t.Fatalf("обычный doctor не должен возвращать блок integrity: %v", fastData)
+	}
+
+	// With --verify-payloads, doctor catches the corrupted payload and leaks nothing.
+	r = secProc(t, "", "doctor", "--verify-payloads", "--json")
+	if r.code != 1 {
+		t.Fatalf("doctor --verify-payloads на повреждённом payload обязан вернуть код 1: %+v", r)
+	}
+	assertNoLeaks(t, r.stdout+r.stderr, canary)
+	var badEnv struct {
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(r.stdout), &badEnv); err != nil {
+		t.Fatalf("json parse: %v (%s)", err, r.stdout)
+	}
+	if badEnv.Data["problems"].(float64) < 1 {
+		t.Fatalf("ожидалось problems >= 1: %v", badEnv.Data)
+	}
+	badInt := badEnv.Data["integrity"].(map[string]any)
+	if badInt["ok"] != false || badInt["unreadableEntries"].(float64) < 1 {
+		t.Fatalf("ожидалось integrity.ok=false и unreadableEntries>=1: %v", badInt)
+	}
+}
+
 func assertNoLeaks(t *testing.T, text string, forbidden ...string) {
 	t.Helper()
 	for _, s := range forbidden {

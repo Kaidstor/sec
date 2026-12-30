@@ -190,9 +190,11 @@ func samePortable(a, b *Store) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	defer clear(ja)
 	jb, err := MarshalPortable(b)
 	if err != nil {
 		return false, err
 	}
+	defer clear(jb)
 	return bytes.Equal(ja, jb), nil
 }

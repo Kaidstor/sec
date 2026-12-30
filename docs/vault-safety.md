@@ -84,22 +84,46 @@ Safety & exit codes:
 - Exit `0`: store is intact (`ok: true`, zero anomalies).
 - Exit `1`: one or more integrity anomalies detected (`ok: false`, full report in `data`).
 
-## 3. Isolated restore verification (`sec backup verify`)
+For a combined operational + payload check, run:
+
+```sh
+SEC_STORE="$TMP/store.enc" SEC_KEY="$KEY" sec doctor --verify-payloads [--json]
+```
+
+Without `--verify-payloads`, `sec doctor` keeps its fast catalog-only check; with the flag, it additionally runs `store.InspectIntegrity()` over all payloads, history, redo, and file-secret base64 data without exposing any secret values.
+
+## 3. Isolated restore verification (`sec backup verify`, `sec backup --verify`, `sec restore --dry-run`)
 
 ```sh
 SEC_STORE="$TMP/store.enc" SEC_KEY="$KEY" SEC_PASSPHRASE="$PASS" \
   sec backup verify "$TMP/backup.enc" [--json]
 ```
 
-How it works:
+You can also verify a freshly written backup immediately in one step (reusing the passphrase in memory without a second prompt):
+
+```sh
+SEC_STORE="$TMP/store.enc" SEC_KEY="$KEY" SEC_PASSPHRASE="$PASS" \
+  sec backup --file "$TMP/backup.enc" --verify [--json]
+```
+
+Or preview and verify a restore without modifying the active store or writing to `audit.jsonl`:
+
+```sh
+SEC_STORE="$TMP/store.enc" SEC_KEY="$KEY" SEC_PASSPHRASE="$PASS" \
+  sec restore --file "$TMP/backup.enc" --dry-run [--replace] [--json]
+```
+
+`restore --dry-run` runs the same isolated temporary-SQLite restore verification (integrity + canonical model match) and, when the current store is present, prints a non-disclosing diff plan (`added`, `updated`, `removed` for `--replace`, `skipped` for incoming links over own values in `merge`, and `unchanged`). On a clean machine without an existing store (`currentStore: "absent"`) or when the current store cannot be opened (`currentStore: "unavailable"` with a warning), it still validates the backup and exits `0` if valid.
+
+How isolated verification works:
 
 1. Reads and hashes (`sha256`, byte size) the backup blob and decrypts it with the passphrase (`SEC_PASSPHRASE` or hidden prompt).
 2. Parses the portable payload and records expected project/entry/file-secret/history/redo counts.
 3. Creates a fresh private `0700` temporary directory (`sec-backup-verify-*`) and an ephemeral random 32-byte key in memory — **never touching the active vault, its lockfile, or the OS Keychain**.
 4. Restores the backup into a brand-new isolated SQLite vault inside the temporary directory (`store.CreateIsolated`).
-5. Runs `store.InspectIntegrityAt` on the restored copy and verifies that all counts match and zero entries or blobs are unreadable.
+5. Runs `store.InspectIntegrityAt` and canonical model comparison (`store.MatchesIsolated`) on the restored copy and verifies that all counts match and zero entries or blobs are unreadable.
 6. Deletes the temporary directory and confirms cleanup (`isolatedTempCleaned: true`).
-7. Updates non-sensitive verification status in `backup-status.json` next to `store.Path()`.
+7. For `backup verify` and `backup --verify`, updates non-sensitive verification status in `backup-status.json` next to `store.Path()`.
 
 Exit `0` on pass, `1` on decryption failure, tampering, count mismatch, or integrity anomalies — without ever printing secret values or passphrases.
 

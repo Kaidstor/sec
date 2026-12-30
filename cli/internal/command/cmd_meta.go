@@ -304,9 +304,13 @@ func fmtSince(from, to time.Time) string {
 }
 
 // doctorCommand — здоровье хранилища: права файла, бэкенд ключа, доступность
-// журнала, дубли значений (по отпечатку), сколько ключей пора ротировать.
+// журнала, дубли значений (по отпечатку), сколько ключей пора ротировать;
+// с --verify-payloads дополнительно проверяет расшифровку и целостность всех
+// payload, истории, redo и файловых секретов без раскрытия значений.
 func doctorCommand(args []string) int {
 	fs := newFlagSet("doctor")
+	var verifyPayloads bool
+	fs.BoolVar(&verifyPayloads, "verify-payloads", false, "проверить расшифровку и целостность всех payload, истории, redo и файловых секретов")
 	_ = fs.Parse(args)
 
 	problems := 0
@@ -315,9 +319,14 @@ func doctorCommand(args []string) int {
 		Message string `json:"message"`
 	}
 	checks := []check{}
+	var integrityRep *store.IntegrityReport
 	done := func() int {
 		fmt.Fprintf(stdout, "итог: проблем — %d\n", problems)
-		emit(map[string]any{"checks": checks, "problems": problems})
+		payload := map[string]any{"checks": checks, "problems": problems}
+		if integrityRep != nil {
+			payload["integrity"] = integrityRep
+		}
+		emit(payload)
 		return boolToCode(problems > 0)
 	}
 	warn := func(format string, a ...any) {
@@ -410,6 +419,34 @@ func doctorCommand(args []string) int {
 		warn("пора ротировать: %d (подробнее: sec stale)", stale)
 	} else {
 		okline("просроченных по политике нет")
+	}
+
+	if verifyPayloads {
+		fmtName := st.Format()
+		// закрываем открытый дескриптор до InspectIntegrity, чтобы в процессе не
+		// было двух параллельных SQLite-дескрипторов одного файла (POSIX fcntl)
+		st.Close()
+		if fmtName == "none" {
+			okline("целостность payload: хранилище ещё не создано (проверять нечего)")
+		} else {
+			rep := store.InspectIntegrity()
+			integrityRep = &rep
+			if rep.OK {
+				okline("целостность payload: ok (%d записей, история: %d, redo: %d, файловых: %d)",
+					rep.ReadableEntries, rep.HistoryVersions, rep.RedoVersions, rep.FileSecrets.Readable)
+			} else {
+				warn("целостность payload: ошибки (читаемых %d/%d, история: %d, redo: %d, файловых: %d/%d, аномалий: %d)",
+					rep.ReadableEntries, rep.Entries, rep.HistoryVersions, rep.RedoVersions,
+					rep.FileSecrets.Readable, rep.FileSecrets.Total, len(rep.Anomalies))
+				for _, a := range rep.Anomalies {
+					if a.Ref != "" {
+						warn("payload [%s/%s] %s: %s", a.Scope, a.Code, a.Ref, a.Message)
+					} else {
+						warn("payload [%s/%s]: %s", a.Scope, a.Code, a.Message)
+					}
+				}
+			}
+		}
 	}
 
 	return done()

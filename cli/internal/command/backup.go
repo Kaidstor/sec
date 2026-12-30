@@ -62,7 +62,9 @@ func backupCommand(args []string) int {
 
 	fs := newFlagSet("backup")
 	var file string
+	var verify bool
 	fs.StringVar(&file, "file", "", "куда записать бэкап (обязателен)")
+	fs.BoolVar(&verify, "verify", false, "сразу прогнать изолированную проверку восстановления записанного бэкапа")
 	_ = fs.Parse(args)
 	if file == "" {
 		die("укажи файл: sec backup --file sec-backup.enc  (или: sec backup verify <файл> | sec backup status)")
@@ -94,10 +96,11 @@ func backupCommand(args []string) int {
 	for _, keys := range st.Projects {
 		total += len(keys)
 	}
+	absFile := cleanAbsPath(file)
 	sha := backup.SHA256Hex(blob)
 	rec := backup.BackupRecord{
 		Timestamp: time.Now().UTC().Format(time.RFC3339),
-		File:      cleanAbsPath(file),
+		File:      absFile,
 		SHA256:    sha,
 		SizeBytes: int64(len(blob)),
 		Projects:  len(st.Projects),
@@ -107,16 +110,46 @@ func backupCommand(args []string) int {
 		warnf("не удалось обновить статус бэкапа: %v", err)
 	}
 	audit.Record("backup", "*", "→ "+file)
+
+	var vres *backupVerifyResult
+	if verify {
+		written, rerr := os.ReadFile(file)
+		if rerr != nil {
+			return fail(1, kindIO, "бэкап записан в %s, но не удалось прочитать его для проверки: %v", file, rerr)
+		}
+		v := verifyBackupIsolated(absFile, written, pass, time.Now().UTC())
+		vres = &v
+		recordBackupVerifyStatus(v)
+		outcome := "ok"
+		if !v.OK {
+			outcome = "fail"
+		}
+		audit.Record("backup-verify", "*", fmt.Sprintf("%s (%s)", file, outcome))
+		if !v.OK {
+			printBackupVerifyResult(v)
+			return fail(1, kindStore, "бэкап записан в %s, но не прошёл проверку восстановления: %s", file, v.Error)
+		}
+	}
+
 	fmt.Fprintf(stdout, "бэкап записан: %s (%d проектов, %d ключей)\n", file, len(st.Projects), total)
-	fmt.Fprintln(stdout, "проверка на изолированной копии: sec backup verify "+file)
+	if vres != nil {
+		printBackupVerifyResult(*vres)
+	} else {
+		fmt.Fprintln(stdout, "проверка на изолированной копии: sec backup verify "+file)
+	}
 	fmt.Fprintln(stdout, "восстановление на другой машине: sec restore --file "+file)
-	emit(map[string]any{
+	payload := map[string]any{
 		"file":      file,
 		"projects":  len(st.Projects),
 		"keys":      total,
 		"sha256":    sha,
 		"sizeBytes": len(blob),
-	})
+	}
+	if vres != nil {
+		payload["verified"] = vres.OK
+		payload["verification"] = vres
+	}
+	emit(payload)
 	return 0
 }
 
@@ -128,6 +161,7 @@ type backupVerifyResult struct {
 	Timestamp           string                 `json:"timestamp"`
 	IsolatedTempCleaned bool                   `json:"isolatedTempCleaned"`
 	CountsMatch         bool                   `json:"countsMatch"`
+	ModelMatch          bool                   `json:"modelMatch"`
 	ExpectedProjects    int                    `json:"expectedProjects"`
 	ExpectedEntries     int                    `json:"expectedEntries"`
 	ExpectedFileSecrets int                    `json:"expectedFileSecrets"`
@@ -167,9 +201,9 @@ func countPortable(st *store.Store) portableCounts {
 
 // verifyBackupIsolated decrypts and restores a backup blob into a freshly
 // created isolated temporary directory using an ephemeral key, runs the full
-// integrity check on the restored copy, compares counts, cleans up the temp
-// directory, and returns a non-sensitive report without touching the active
-// vault or OS Keychain.
+// integrity check and model comparison on the restored copy, cleans up the
+// temp directory, and returns a non-sensitive report without touching the
+// active vault or OS Keychain.
 func verifyBackupIsolated(absFile string, data []byte, pass string, now time.Time) backupVerifyResult {
 	res := backupVerifyResult{
 		File:      absFile,
@@ -192,10 +226,20 @@ func verifyBackupIsolated(absFile string, data []byte, pass string, now time.Tim
 		res.IsolatedTempCleaned = true
 		return res
 	}
+	return verifyParsedBackupIsolated(absFile, data, bak, now)
+}
+
+func verifyParsedBackupIsolated(absFile string, data []byte, bak *store.Store, now time.Time) backupVerifyResult {
 	expected := countPortable(bak)
-	res.ExpectedProjects = expected.projects
-	res.ExpectedEntries = expected.entries
-	res.ExpectedFileSecrets = expected.fileSecrets
+	res := backupVerifyResult{
+		File:                absFile,
+		SHA256:              backup.SHA256Hex(data),
+		SizeBytes:           int64(len(data)),
+		Timestamp:           now.UTC().Format(time.RFC3339),
+		ExpectedProjects:    expected.projects,
+		ExpectedEntries:     expected.entries,
+		ExpectedFileSecrets: expected.fileSecrets,
+	}
 
 	tmpDir, err := os.MkdirTemp("", "sec-backup-verify-*")
 	if err != nil {
@@ -225,6 +269,10 @@ func verifyBackupIsolated(absFile string, data []byte, pass string, now time.Tim
 
 	rep := store.InspectIntegrityAt(tmpStore, ephemeralKey, "ephemeral")
 	res.Integrity = &rep
+	if rep.OK {
+		matched, merr := store.MatchesIsolated(tmpStore, ephemeralKey, bak)
+		res.ModelMatch = merr == nil && matched
+	}
 
 	removeErr := os.RemoveAll(tmpDir)
 	_, statErr := os.Stat(tmpDir)
@@ -244,12 +292,44 @@ func verifyBackupIsolated(absFile string, data []byte, pass string, now time.Tim
 		res.Error = "в восстановленной копии обнаружены аномалии целостности"
 	case !res.CountsMatch:
 		res.Error = "количество записей в восстановленной копии не совпало с бэкапом"
+	case !res.ModelMatch:
+		res.Error = "восстановленная модель хранилища не совпала с бэкапом"
 	case !cleaned:
 		res.Error = "не удалось полностью удалить временный каталог проверки"
 	default:
 		res.OK = true
 	}
 	return res
+}
+
+func recordBackupVerifyStatus(res backupVerifyResult) {
+	vrec := backup.VerifyRecord{
+		Timestamp: res.Timestamp,
+		File:      res.File,
+		SHA256:    res.SHA256,
+		SizeBytes: res.SizeBytes,
+		OK:        res.OK,
+		Projects:  res.ExpectedProjects,
+		Entries:   res.ExpectedEntries,
+		Error:     res.Error,
+	}
+	if res.Integrity != nil {
+		vrec.Projects = res.Integrity.Projects
+		vrec.Entries = res.Integrity.Entries
+		vrec.ReadableEntries = res.Integrity.ReadableEntries
+		vrec.UnreadableEntries = res.Integrity.UnreadableEntries
+		vrec.FileSecrets = res.Integrity.FileSecrets.Total
+		for _, a := range res.Integrity.Anomalies {
+			if a.Ref != "" {
+				vrec.Anomalies = append(vrec.Anomalies, fmt.Sprintf("%s/%s:%s", a.Scope, a.Code, a.Ref))
+			} else {
+				vrec.Anomalies = append(vrec.Anomalies, fmt.Sprintf("%s/%s", a.Scope, a.Code))
+			}
+		}
+	}
+	if err := backup.RecordVerify(backup.StatusPath(), vrec); err != nil {
+		warnf("не удалось обновить статус проверки бэкапа: %v", err)
+	}
 }
 
 func backupVerifyCommand(args []string) int {
@@ -279,34 +359,7 @@ func backupVerifyCommand(args []string) int {
 
 	absFile := cleanAbsPath(file)
 	res := verifyBackupIsolated(absFile, data, pass, time.Now().UTC())
-
-	vrec := backup.VerifyRecord{
-		Timestamp: res.Timestamp,
-		File:      res.File,
-		SHA256:    res.SHA256,
-		SizeBytes: res.SizeBytes,
-		OK:        res.OK,
-		Projects:  res.ExpectedProjects,
-		Entries:   res.ExpectedEntries,
-		Error:     res.Error,
-	}
-	if res.Integrity != nil {
-		vrec.Projects = res.Integrity.Projects
-		vrec.Entries = res.Integrity.Entries
-		vrec.ReadableEntries = res.Integrity.ReadableEntries
-		vrec.UnreadableEntries = res.Integrity.UnreadableEntries
-		vrec.FileSecrets = res.Integrity.FileSecrets.Total
-		for _, a := range res.Integrity.Anomalies {
-			if a.Ref != "" {
-				vrec.Anomalies = append(vrec.Anomalies, fmt.Sprintf("%s/%s:%s", a.Scope, a.Code, a.Ref))
-			} else {
-				vrec.Anomalies = append(vrec.Anomalies, fmt.Sprintf("%s/%s", a.Scope, a.Code))
-			}
-		}
-	}
-	if err := backup.RecordVerify(backup.StatusPath(), vrec); err != nil {
-		warnf("не удалось обновить статус проверки бэкапа: %v", err)
-	}
+	recordBackupVerifyStatus(res)
 
 	outcome := "ok"
 	if !res.OK {
@@ -418,9 +471,10 @@ func backupStatusCommand(args []string) int {
 func restoreCommand(args []string) int {
 	fs := newFlagSet("restore")
 	var file string
-	var replace bool
+	var replace, dryRun bool
 	fs.StringVar(&file, "file", "", "файл бэкапа (обязателен)")
 	fs.BoolVar(&replace, "replace", false, "заменить хранилище целиком (по умолчанию — merge)")
+	fs.BoolVar(&dryRun, "dry-run", false, "проверить бэкап на временной копии и показать план изменений без записи")
 	_ = fs.Parse(args)
 	if file == "" {
 		die("укажи файл: sec restore --file sec-backup.enc")
@@ -438,9 +492,13 @@ func restoreCommand(args []string) int {
 	if err != nil {
 		dieK(kindAuth, "%v", err)
 	}
+	defer clear(pt)
 	bak, err := store.ParsePortable(pt)
 	if err != nil {
 		dieK(kindIO, "бэкап %s: %v", file, err)
+	}
+	if dryRun {
+		return restoreDryRun(file, data, bak, replace)
 	}
 
 	st, _, _, err := store.Begin(true)
@@ -474,6 +532,169 @@ func restoreCommand(args []string) int {
 	}
 	emit(map[string]any{"file": file, "mode": mode, "added": added, "updated": updated, "skipped": emptyIfNil(skipped)})
 	return 0
+}
+
+type restorePlan struct {
+	Added     []string `json:"added"`
+	Updated   []string `json:"updated"`
+	Removed   []string `json:"removed"`
+	Skipped   []string `json:"skipped"`
+	Unchanged int      `json:"unchanged"`
+}
+
+type restoreDryRunResult struct {
+	DryRun       bool               `json:"dryRun"`
+	File         string             `json:"file"`
+	Mode         string             `json:"mode"`
+	OK           bool               `json:"ok"`
+	CurrentStore string             `json:"currentStore"` // present | absent | unavailable
+	Verification backupVerifyResult `json:"verification"`
+	Plan         *restorePlan       `json:"plan,omitempty"`
+}
+
+func restoreDryRun(file string, data []byte, bak *store.Store, replace bool) int {
+	mode := "merge"
+	if replace {
+		mode = "replace"
+	}
+
+	vres := verifyParsedBackupIsolated(cleanAbsPath(file), data, bak, time.Now().UTC())
+
+	curState := "absent"
+	var plan *restorePlan
+	if _, statErr := os.Stat(store.Path()); errors.Is(statErr, os.ErrNotExist) {
+		curState = "absent"
+		p := buildRestorePlan(nil, bak, nil, replace)
+		plan = &p
+	} else if statErr != nil {
+		curState = "unavailable"
+		warnf("текущее хранилище недоступно (%v) — показана только изолированная проверка бэкапа", statErr)
+	} else {
+		cur, mkey, _, oerr := store.Open(false)
+		if oerr != nil {
+			curState = "unavailable"
+			warnf("текущее хранилище недоступно (%v) — показана только изолированная проверка бэкапа", oerr)
+		} else {
+			defer cur.Close()
+			curState = "present"
+			p := buildRestorePlan(cur, bak, mkey, replace)
+			plan = &p
+		}
+	}
+
+	res := restoreDryRunResult{
+		DryRun:       true,
+		File:         file,
+		Mode:         mode,
+		OK:           vres.OK,
+		CurrentStore: curState,
+		Verification: vres,
+		Plan:         plan,
+	}
+
+	printRestoreDryRunResult(res)
+	emit(res)
+	if !res.OK {
+		return 1
+	}
+	return 0
+}
+
+func buildRestorePlan(cur, bak *store.Store, mkey []byte, replace bool) restorePlan {
+	plan := restorePlan{
+		Added:   []string{},
+		Updated: []string{},
+		Removed: []string{},
+		Skipped: []string{},
+	}
+	for _, p := range store.SortedKeys(bak.Projects) {
+		bkeys := bak.Projects[p]
+		var ckeys map[string]store.Secret
+		if cur != nil {
+			ckeys = cur.Projects[p]
+		}
+		for _, k := range store.SortedKeys(bkeys) {
+			ref := p + "/" + k
+			s := bkeys[k]
+			c, exists := ckeys[k]
+			if !exists {
+				plan.Added = append(plan.Added, ref)
+				continue
+			}
+			if s.Ref != "" || c.Ref != "" {
+				switch {
+				case s.Ref == c.Ref:
+					plan.Unchanged++
+				case !replace && s.Ref != "" && c.Ref == "":
+					plan.Skipped = append(plan.Skipped, ref)
+				default:
+					plan.Updated = append(plan.Updated, ref)
+				}
+				continue
+			}
+			if c.Val.EqualValue(s.Val, mkey) && c.Enc == s.Enc {
+				plan.Unchanged++
+				continue
+			}
+			plan.Updated = append(plan.Updated, ref)
+		}
+	}
+	if replace && cur != nil {
+		for _, p := range store.SortedKeys(cur.Projects) {
+			ckeys := cur.Projects[p]
+			bkeys := bak.Projects[p]
+			for _, k := range store.SortedKeys(ckeys) {
+				if _, ok := bkeys[k]; !ok {
+					plan.Removed = append(plan.Removed, p+"/"+k)
+				}
+			}
+		}
+	}
+	return plan
+}
+
+func printRestoreDryRunResult(res restoreDryRunResult) {
+	status := "OK"
+	if !res.OK {
+		status = "FAIL"
+	}
+	fmt.Fprintf(stdout, "пробное восстановление (dry-run, хранилище не изменено): %s\n", status)
+	fmt.Fprintf(stdout, "  файл:          %s\n", res.File)
+	fmt.Fprintf(stdout, "  режим:         %s\n", res.Mode)
+	switch res.CurrentStore {
+	case "present":
+		fmt.Fprintln(stdout, "  текущий стор:  найден")
+	case "absent":
+		fmt.Fprintln(stdout, "  текущий стор:  отсутствует (новая машина)")
+	default:
+		fmt.Fprintln(stdout, "  текущий стор:  недоступен")
+	}
+	printBackupVerifyResult(res.Verification)
+	if res.Plan != nil {
+		p := res.Plan
+		fmt.Fprintln(stdout, "  план применения:")
+		if len(p.Added) > 0 {
+			fmt.Fprintf(stdout, "    + добавить (%d):   %s\n", len(p.Added), strings.Join(p.Added, ", "))
+		} else {
+			fmt.Fprintln(stdout, "    + добавить:      0")
+		}
+		if len(p.Updated) > 0 {
+			fmt.Fprintf(stdout, "    ~ обновить (%d):   %s\n", len(p.Updated), strings.Join(p.Updated, ", "))
+		} else {
+			fmt.Fprintln(stdout, "    ~ обновить:      0")
+		}
+		if res.Mode == "replace" {
+			if len(p.Removed) > 0 {
+				fmt.Fprintf(stdout, "    - удалить (%d):    %s\n", len(p.Removed), strings.Join(p.Removed, ", "))
+			} else {
+				fmt.Fprintln(stdout, "    - удалить:       0")
+			}
+		}
+		if len(p.Skipped) > 0 {
+			fmt.Fprintf(stdout, "    ! пропустить (%d): %s (входящие ссылки поверх собственных значений)\n", len(p.Skipped), strings.Join(p.Skipped, ", "))
+		}
+		fmt.Fprintf(stdout, "    = без изменений: %d\n", p.Unchanged)
+	}
 }
 
 // warnMergeSkipped — входящие ссылки, не применённые поверх локальных

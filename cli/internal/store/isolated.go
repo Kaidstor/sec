@@ -127,6 +127,35 @@ func CreateIsolated(path string, st *Store, key []byte) error {
 	return syncDir(parentDir)
 }
 
+// MatchesIsolated opens an isolated SQLite store at path using the explicit
+// 32-byte key (without touching SEC_STORE, Keychain, or the global session)
+// and checks whether its canonical portable representation matches expected
+// byte-for-byte.
+func MatchesIsolated(path string, key []byte, expected *Store) (bool, error) {
+	if len(key) != 32 {
+		return false, errors.New("мастер-ключ должен быть длиной 32 байта")
+	}
+	if expected == nil {
+		return false, errors.New("пустая модель хранилища")
+	}
+	d, err := openSQL(path, false)
+	if err != nil {
+		return false, err
+	}
+	defer d.close()
+	if err := d.begin(false); err != nil {
+		return false, err
+	}
+	got, err := d.readCatalog(key)
+	if err != nil {
+		return false, err
+	}
+	if err := d.preload(got, PreloadOptions{IncludeHistory: true, IncludeRedo: true}); err != nil {
+		return false, err
+	}
+	return samePortable(expected, got)
+}
+
 func ensureNoExistingTarget(path string) error {
 	for _, sfx := range []string{"", "-wal", "-shm", "-journal", ".lock"} {
 		candidate := path + sfx

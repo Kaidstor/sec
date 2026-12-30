@@ -339,11 +339,11 @@ Credential Manager (fallback: env SEC_KEY / файл).
                                        и правила (поля *_TOKEN/*_PASSWORD, пароль в URI, PEM)
   sec render <tpl> --file <out>        шаблон с {{ secret "proj/KEY" }} → файл
   sec stale [proj] [--older-than 90d]  какие секреты пора ротировать
-  sec doctor                           здоровье хранилища (права, дубли, ротация)
-  sec backup --file <f>                весь стор одним файлом под passphrase
+  sec doctor [--verify-payloads]       здоровье хранилища (права, дубли, ротация; --verify-payloads — полная проверка payload)
+  sec backup --file <f> [--verify]     весь стор одним файлом под passphrase (--verify — сразу проверить восстановление)
   sec backup verify <f>                изолированная проверка восстановления бэкапа (без трогания стора)
   sec backup status                    сводка последнего бэкапа и последней успешной проверки восстановления
-  sec restore --file <f> [--replace]   восстановить (умолч. merge, старое в истории)
+  sec restore --file <f> [--replace] [--dry-run]  восстановить (умолч. merge; --dry-run — проверка и план без записи)
   sec fixture --store <f> [...]        создать новое синтетическое тестовое хранилище (только изолированно)
   sec sync --file <blob>               синхронизация через общий passphrase-блоб
   sec rekey                            ротация мастер-ключа с перешифровкой стора
