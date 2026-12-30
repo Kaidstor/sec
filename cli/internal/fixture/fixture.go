@@ -15,6 +15,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/kaidstor/sec/internal/store"
@@ -149,7 +150,7 @@ func Generate(opts Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	if opts.Projects < 0 || opts.Entries < 0 || opts.FileSecrets < 0 || opts.History < 0 {
+	if opts.Projects < 0 || opts.Entries < 0 || opts.FileSecrets < 0 || opts.FileBytes < 0 || opts.History < 0 {
 		return Result{}, errors.New("параметры генерации не могут быть отрицательными")
 	}
 	if opts.Projects == 0 {
@@ -355,12 +356,20 @@ func canonicalPathStrict(p string) (string, error) {
 	}
 }
 
+func normPathForCompare(p string) string {
+	c := filepath.Clean(p)
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		return strings.ToLower(c)
+	}
+	return c
+}
+
 func samePath(a, b string) bool {
-	return filepath.Clean(a) == filepath.Clean(b)
+	return normPathForCompare(a) == normPathForCompare(b)
 }
 
 func sameOrWithin(target, dir string) bool {
-	rel, err := filepath.Rel(dir, target)
+	rel, err := filepath.Rel(normPathForCompare(dir), normPathForCompare(target))
 	if err != nil {
 		return false
 	}

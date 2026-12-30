@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -41,6 +42,28 @@ func TestValidateIsolatedRejectsUnsafeTargets(t *testing.T) {
 	defTarget := filepath.Join(fakeXDG, "sec", "store.enc")
 	if _, _, err := ValidateIsolated(defTarget, testKeyHex); err == nil {
 		t.Fatal("ожидался отказ на пути хранилища по умолчанию")
+	}
+
+	// Case-variant paths into the default sec directory must be rejected on
+	// case-insensitive filesystems (macOS APFS / Windows NTFS).
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		caseTarget := filepath.Join(fakeXDG, "SEC", "new-vault.enc")
+		if _, _, err := ValidateIsolated(caseTarget, testKeyHex); err == nil {
+			t.Fatal("ожидался отказ на пути с другим регистром в рабочий каталог")
+		}
+		nestedCaseTarget := filepath.Join(fakeXDG, "SeC", "nested", "vault.enc")
+		if _, _, err := ValidateIsolated(nestedCaseTarget, testKeyHex); err == nil {
+			t.Fatal("ожидался отказ на вложенном пути с другим регистром в рабочий каталог")
+		}
+	}
+
+	// Negative --file-bytes must be rejected rather than silently defaulting.
+	negTarget := filepath.Join(dir, "neg-bytes", "store.enc")
+	if _, err := Generate(Options{StorePath: negTarget, KeyHex: testKeyHex, FileSecrets: 1, FileBytes: -1}); err == nil {
+		t.Fatal("ожидался отказ при отрицательном FileBytes")
+	}
+	if _, err := os.Lstat(negTarget); !os.IsNotExist(err) {
+		t.Fatal("файл не должен создаваться при отрицательном FileBytes")
 	}
 
 	// Symlinked directory pointing into the default sec dir must be rejected.

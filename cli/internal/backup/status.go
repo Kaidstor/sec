@@ -153,22 +153,87 @@ func SaveStatus(path string, sf *StatusFile) error {
 	return os.Rename(tmp, path)
 }
 
-// RecordBackup updates LastBackup in the status file at path.
-func RecordBackup(path string, rec BackupRecord) error {
-	sf, _ := LoadStatus(path)
-	sf.LastBackup = &rec
+const statusLockWait = 5 * time.Second
+
+func acquireStatusLock(path string) (*os.File, error) {
+	lockPath := path + ".lock"
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("блокировка %s: %w", lockPath, err)
+	}
+	deadline := time.Now().Add(statusLockWait)
+	backoff := time.Millisecond
+	for {
+		busy, err := statusFlockTry(f)
+		if err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("блокировка %s: %w", lockPath, err)
+		}
+		if !busy {
+			return f, nil
+		}
+		if time.Now().After(deadline) {
+			_ = f.Close()
+			return nil, fmt.Errorf("файл статуса бэкапов занят дольше %s (%s)", statusLockWait, lockPath)
+		}
+		time.Sleep(backoff)
+		if backoff < 50*time.Millisecond {
+			backoff *= 2
+			if backoff > 50*time.Millisecond {
+				backoff = 50 * time.Millisecond
+			}
+		}
+	}
+}
+
+func releaseStatusLock(f *os.File) {
+	if f == nil {
+		return
+	}
+	_ = statusFlockUnlock(f)
+	_ = f.Close()
+}
+
+func updateStatus(path string, mutate func(*StatusFile)) error {
+	lock, err := acquireStatusLock(path)
+	if err != nil {
+		return err
+	}
+	defer releaseStatusLock(lock)
+
+	sf, err := LoadStatus(path)
+	if err != nil {
+		return err
+	}
+	mutate(sf)
 	return SaveStatus(path, sf)
 }
 
-// RecordVerify updates LastVerify (and LastVerifiedOK when rec.OK is true).
+// RecordBackup updates LastBackup in the status file at path under an
+// exclusive file lock. Returns an error without overwriting if the existing
+// status file is malformed or has an unsupported newer version.
+func RecordBackup(path string, rec BackupRecord) error {
+	return updateStatus(path, func(sf *StatusFile) {
+		r := rec
+		sf.LastBackup = &r
+	})
+}
+
+// RecordVerify updates LastVerify (and LastVerifiedOK when rec.OK is true)
+// under an exclusive file lock. Returns an error without overwriting if the
+// existing status file is malformed or has an unsupported newer version.
 func RecordVerify(path string, rec VerifyRecord) error {
-	sf, _ := LoadStatus(path)
-	sf.LastVerify = &rec
-	if rec.OK {
-		okCopy := rec
-		sf.LastVerifiedOK = &okCopy
-	}
-	return SaveStatus(path, sf)
+	return updateStatus(path, func(sf *StatusFile) {
+		r := rec
+		sf.LastVerify = &r
+		if rec.OK {
+			okCopy := rec
+			sf.LastVerifiedOK = &okCopy
+		}
+	})
 }
 
 // BuildStatusSummary builds a human- and JSON-friendly summary at the given time.

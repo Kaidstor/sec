@@ -1,10 +1,12 @@
 package backup
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -109,5 +111,82 @@ func TestStatusTrackingAndSummary(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "passphrase") {
 		t.Error("status-файл не должен хранить passphrase")
+	}
+}
+
+func TestRecordPreservesMalformedAndFutureVersionStatus(t *testing.T) {
+	cases := []struct {
+		name    string
+		content []byte
+	}{
+		{"malformed", []byte("{not-valid-json")},
+		{"future_version", []byte(`{"version":99,"lastVerifiedOk":{"ok":true,"entries":42}}`)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "backup-status.json")
+			if err := os.WriteFile(p, tc.content, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := RecordBackup(p, BackupRecord{Timestamp: "2026-12-30T10:00:00Z", File: "bak.enc", SHA256: "aa"}); err == nil {
+				t.Fatal("RecordBackup обязан вернуть ошибку на повреждённом/новом файле")
+			}
+			if got, err := os.ReadFile(p); err != nil || !bytes.Equal(got, tc.content) {
+				t.Fatalf("RecordBackup перезаписал файл: err=%v got=%q", err, got)
+			}
+			if err := RecordVerify(p, VerifyRecord{Timestamp: "2026-12-30T10:05:00Z", File: "bak.enc", OK: true}); err == nil {
+				t.Fatal("RecordVerify обязан вернуть ошибку на повреждённом/новом файле")
+			}
+			if got, err := os.ReadFile(p); err != nil || !bytes.Equal(got, tc.content) {
+				t.Fatalf("RecordVerify перезаписал файл: err=%v got=%q", err, got)
+			}
+		})
+	}
+}
+
+func TestRecordBackupAndVerifyConcurrent(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "backup-status.json")
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			errs <- RecordBackup(p, BackupRecord{
+				Timestamp: "2026-12-30T10:00:00Z",
+				File:      "bak.enc",
+				SHA256:    "aaaaaaaaaaaaaaaa",
+				SizeBytes: 1024,
+				Projects:  3,
+				Entries:   10,
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			errs <- RecordVerify(p, VerifyRecord{
+				Timestamp:       "2026-12-30T10:01:00Z",
+				File:            "bak.enc",
+				SHA256:          "aaaaaaaaaaaaaaaa",
+				SizeBytes:       1024,
+				OK:              true,
+				Projects:        3,
+				Entries:         10,
+				ReadableEntries: 10,
+			})
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("конкурентная запись статуса завершилась ошибкой: %v", err)
+		}
+	}
+	sf, err := LoadStatus(p)
+	if err != nil {
+		t.Fatalf("LoadStatus: %v", err)
+	}
+	if sf.LastBackup == nil || sf.LastVerify == nil || sf.LastVerifiedOK == nil {
+		t.Fatalf("потеряно одно из обновлений при конкурентной записи: %+v", sf)
 	}
 }
