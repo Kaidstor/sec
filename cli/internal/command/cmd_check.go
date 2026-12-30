@@ -105,10 +105,14 @@ func checkCommand(args []string) int {
 	proj, rest := splitArgs(args)
 	fs := newFlagSet("check")
 	var file string
-	var allProfiles bool
+	var allProfiles, integrity bool
 	fs.StringVar(&file, "file", ".sec", "манифест требуемых ключей")
 	fs.BoolVar(&allProfiles, "all-profiles", false, "проверить все профили из profiles, а не только выбранный")
+	fs.BoolVar(&integrity, "integrity", false, "проверить целостность хранилища без раскрытия значений")
 	_ = fs.Parse(rest)
+	if integrity {
+		return integrityCheckCommand()
+	}
 	if proj == "" {
 		proj = fs.Arg(0)
 	}
@@ -181,4 +185,60 @@ func checkCommand(args []string) int {
 		return 2
 	}
 	return 0
+}
+
+func integrityCheckCommand() int {
+	rep := store.InspectIntegrity()
+	printIntegrityReport(rep)
+	emit(rep)
+	if !rep.OK {
+		return 1
+	}
+	return 0
+}
+
+func printIntegrityReport(rep store.IntegrityReport) {
+	status := "OK"
+	if !rep.OK {
+		status = "FAIL"
+	}
+	fmt.Fprintf(stdout, "целостность хранилища: %s\n", status)
+	fmt.Fprintf(stdout, "  хранилище:   %s\n", rep.Store)
+	fmt.Fprintf(stdout, "  формат:      %s", rep.Format)
+	if rep.SchemaVersion > 0 {
+		fmt.Fprintf(stdout, " (схема v%d)", rep.SchemaVersion)
+	}
+	if rep.Backend != "" {
+		fmt.Fprintf(stdout, ", ключ: %s", rep.Backend)
+	}
+	fmt.Fprintln(stdout)
+	if rep.WALSizeBytes > 0 {
+		fmt.Fprintf(stdout, "  размер:      %d байт (+WAL %d байт)\n", rep.SizeBytes, rep.WALSizeBytes)
+	} else {
+		fmt.Fprintf(stdout, "  размер:      %d байт\n", rep.SizeBytes)
+	}
+	if rep.SQLiteQuickCheck != "" {
+		fmt.Fprintf(stdout, "  SQLite:      quick_check=%s\n", rep.SQLiteQuickCheck)
+	}
+	fmt.Fprintf(stdout, "  проектов:    %d\n", rep.Projects)
+	fmt.Fprintf(stdout, "  записей:     %d (читаемых: %d, повреждённых/нечитаемых: %d; собственных: %d, ссылок: %d, битых ссылок: %d)\n",
+		rep.Entries, rep.ReadableEntries, rep.UnreadableEntries, rep.OwnEntries, rep.LinkEntries, rep.BrokenLinks)
+	fmt.Fprintf(stdout, "  файловые:    %d (читаемых: %d, повреждённых: %d; текст: %d, бинарных: %d, размер: %d байт)\n",
+		rep.FileSecrets.Total, rep.FileSecrets.Readable, rep.FileSecrets.Unreadable,
+		rep.FileSecrets.Text, rep.FileSecrets.Binary, rep.FileSecrets.TotalBytes)
+	fmt.Fprintf(stdout, "  версии:      история %d, redo %d\n", rep.HistoryVersions, rep.RedoVersions)
+	if rep.PayloadsExpected > 0 || rep.PayloadsPresent > 0 || rep.OrphanPayloads > 0 {
+		fmt.Fprintf(stdout, "  payload:     ожидалось %d, в базе %d, лишних %d\n",
+			rep.PayloadsExpected, rep.PayloadsPresent, rep.OrphanPayloads)
+	}
+	if len(rep.Anomalies) > 0 {
+		fmt.Fprintf(stdout, "  аномалий:    %d\n", len(rep.Anomalies))
+		for _, a := range rep.Anomalies {
+			if a.Ref != "" {
+				fmt.Fprintf(stdout, "    ✗ [%s/%s] %s: %s\n", a.Scope, a.Code, a.Ref, a.Message)
+			} else {
+				fmt.Fprintf(stdout, "    ✗ [%s/%s] %s\n", a.Scope, a.Code, a.Message)
+			}
+		}
+	}
 }
